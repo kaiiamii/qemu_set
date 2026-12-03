@@ -118,6 +118,8 @@ void dblflt_thdlr(void);
 void mchk_thdlr(void);
 void align_thdlr(void);
 void simderr_thdlr(void);
+void kbd_thdlr(void);
+void serial_thdlr(void);
 
 void
 trap_init(void) {
@@ -158,6 +160,10 @@ trap_init(void) {
      * can legally happen during normal kernel
      * code execution */
     idt[T_PGFLT].gd_ist = 1;
+
+    // LAB 11: Your code here
+    idt[IRQ_OFFSET + IRQ_KBD] = GATE(0, GD_KT, (uint64_t)kbd_thdlr, 3);
+    idt[IRQ_OFFSET + IRQ_SERIAL] = GATE(0, GD_KT, (uint64_t)serial_thdlr, 3);
 
     /* Per-CPU setup */
     trap_init_percpu();
@@ -300,6 +306,16 @@ trap_dispatch(struct Trapframe *tf) {
         // LAB 4: Your code here
         sched_yield();
         
+        return;
+        /* Handle keyboard and serial interrupts. */
+    // LAB 11: Your code here
+    case IRQ_OFFSET + IRQ_KBD:
+        kbd_intr();
+        sched_yield();
+        return;
+    case IRQ_OFFSET + IRQ_SERIAL:
+        serial_intr();
+        sched_yield();
         return;
     default:
         print_trapframe(tf);
@@ -457,6 +473,7 @@ page_fault_handler(struct Trapframe *tf) {
                     tf->tf_err & FEC_R ? 'R' : '-',
                     tf->tf_err & FEC_I ? 'I' : '-');
         }
+        in_page_fault = 0;
         user_mem_assert(curenv, (void *)tf->tf_rsp, sizeof(struct UTrapframe), PROT_W | PROT_USER_);
         env_destroy(curenv);
     }
@@ -498,8 +515,7 @@ page_fault_handler(struct Trapframe *tf) {
 
     /* Reset in_page_fault flag */
     // LAB 9: Your code here:
-    if (envs->env_tf.tf_trapno == T_PGFLT)
-        in_page_fault = 0;
+    in_page_fault = 0;
 
     /* Rerun current environment */
     // LAB 9: Your code here:
