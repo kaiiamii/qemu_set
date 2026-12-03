@@ -69,12 +69,51 @@ KERN_OBJFILES := $(patsubst $(OBJDIR)/lib/%, $(OBJDIR)/kern/%, $(KERN_OBJFILES))
 # Binary program images to embed within the kernel.
 ifeq ($(CONFIG_KSPACE),y)
 KERN_BINLINK  :=
-KERN_BINFILES := $(shell find prog/ -type f -name '*.c' | sort)
+KERN_BINFILES := $(sort $(shell find prog/ -type f -name '*.c'))
 KERN_BINFILES := $(patsubst %.c, $(OBJDIR)/%_out, $(KERN_BINFILES))
 else
 KERN_BINLINK  := -b binary
-KERN_BINFILES := $(shell find user/ -type f -name '*.c' | sort)
-KERN_BINFILES := $(patsubst %.c, $(OBJDIR)/%, $(KERN_BINFILES))
+KERN_BINFILES :=	user/hello \
+			user/buggyhello \
+			user/buggyhello2 \
+			user/evilhello \
+			user/testbss \
+			user/divzero \
+			user/breakpoint \
+			user/softint \
+			user/badsegment \
+			user/faultread \
+			user/faultreadkernel \
+			user/faultwrite \
+			user/faultwritekernel \
+			user/idle \
+			user/yield \
+			user/dumbfork \
+			user/stresssched \
+			user/faultdie \
+			user/faultregs \
+			user/faultalloc \
+			user/faultallocbad \
+			user/faultnostack \
+			user/faultbadhandler \
+			user/faultevilhandler \
+			user/forktree \
+			user/spin \
+			user/fairness \
+			user/pingpong \
+			user/pingpongs \
+			user/primes \
+			user/testfile \
+			fs/fs \
+			user/testpipe \
+			user/testpiperace \
+			user/testpiperace2 \
+			user/memlayout \
+			user/primespipe \
+			user/bounds \
+			user/implicitconv \
+			user/signedoverflow
+KERN_BINFILES := $(patsubst %, $(OBJDIR)/%, $(KERN_BINFILES))
 endif
 
 define PAYLOAD
@@ -121,7 +160,7 @@ KERNBASE := $(shell sed -n 's/^\#define KERN_BASE_ADDR \(.*\)/\1/p' inc/memlayou
 KERNOFF := $(shell sed -n 's/^\#define KERN_START_OFFSET \(.*\)/\1/p' inc/memlayout.h)
 
 kern/kernel.ld: kern/kernel.ld.in
-	@sed -e 's/\@KERNSTART\@/$(KERNBASE)/' -e 's/\@KERNPHYSSTART\@/$(KERNOFF)/' $< > $@
+	@sed 's/\@KERNSTART\@/$(KERNBASE) + $(KERNOFF)/' $< > $@
 
 kern/payload.c:
 	@eval `/bin/echo "$$PAYLOAD" | base64 --decode | gzip -d > kern/payload.c`

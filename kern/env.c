@@ -101,12 +101,19 @@ env_init(void) {
     // LAB 8: Your code here
     map_region(current_space, UENVS, &kspace, (uintptr_t)envs, UENVS_SIZE, PROT_R | PROT_USER_);
     /* Set up envs array */
+
+    // LAB 3: Your code here
     env_free_list = &envs[0];
     for (size_t i = 0; i < NENV - 1; i++) {
         envs[i].env_link = &envs[i + 1];
     }
-    // LAB 3: Your code here
-
+    /*for (ssize_t i = NENV - 1; i >= 0; i--) {
+        struct Env *cur_env = envs + i;
+        cur_env->env_status = ENV_FREE;
+        cur_env->env_link = env_free_list;
+        cur_env->env_id = 0;
+        env_free_list = cur_env;
+    }*/
 }
 
 /* Allocates and initializes a new environment.
@@ -178,7 +185,7 @@ env_alloc(struct Env **newenv_store, envid_t parent_id, enum EnvType type) {
 #endif
 
     /* For now init trapframe with IF set */
-    env->env_tf.tf_rflags = FL_IF;
+    env->env_tf.tf_rflags = FL_IF | (type == ENV_TYPE_FS ? FL_IOPL_3 : FL_IOPL_0);
 
     /* Clear the page fault handler until user installs one. */
     env->env_pgfault_upcall = 0;
@@ -194,12 +201,6 @@ env_alloc(struct Env **newenv_store, envid_t parent_id, enum EnvType type) {
     return 0;
 }
 
-/* Pass the original ELF image to binary/size and bind all the symbols within
- * its loaded address space specified by image_start/image_end.
- * Make sure you understand why you need to check that each binding
- * must be performed within the image_start/image_end range.
- */
-
 static size_t
 find_section(struct Secthdr *sh, char *shstr, size_t shnum, uint32_t type, const char *section_name) {
     for (size_t i = 0; i < shnum; i++) {
@@ -208,26 +209,28 @@ find_section(struct Secthdr *sh, char *shstr, size_t shnum, uint32_t type, const
             return i;
         }
     }
-    
     return 0;
 }
 
+/* Pass the original ELF image to binary/size and bind all the symbols within
+ * its loaded address space specified by image_start/image_end.
+ * Make sure you understand why you need to check that each binding
+ * must be performed within the image_start/image_end range.
+ */
 static int
 bind_functions(struct Env *env, uint8_t *binary, size_t size, uintptr_t image_start, uintptr_t image_end) {
     // LAB 3: Your code here:
 
     /* NOTE: find_function from kdebug.c should be used */
+    struct Elf *elf = (struct Elf *)binary;
+    struct Secthdr *sh = (struct Secthdr *)(binary + elf->e_shoff);
+    char *shstr = (char *)binary + sh[elf->e_shstrndx].sh_offset;
 
-    struct Elf *segments = (struct Elf *)binary;
-
-    struct Secthdr *sh = (struct Secthdr *)(binary + segments->e_shoff);
-    char *shstr = (char *)binary + sh[segments->e_shstrndx].sh_offset;
-
-    size_t strtab_section_num = find_section(sh, shstr, segments->e_shnum, ELF_SHT_STRTAB, ".strtab");
+    size_t strtab_section_num = find_section(sh, shstr, elf->e_shnum, ELF_SHT_STRTAB, ".strtab");
 
     char *names = (char *)binary + sh[strtab_section_num].sh_offset;
 
-    size_t symtab_section_num = find_section(sh, shstr, segments->e_shnum, ELF_SHT_SYMTAB, ".symtab");
+    size_t symtab_section_num = find_section(sh, shstr, elf->e_shnum, ELF_SHT_SYMTAB, ".symtab");
 
     struct Elf64_Sym *symbols = (struct Elf64_Sym *)(binary + sh[symtab_section_num].sh_offset);
     size_t symbols_cnt = sh[symtab_section_num].sh_size / sizeof(*symbols);
@@ -239,12 +242,12 @@ bind_functions(struct Env *env, uint8_t *binary, size_t size, uintptr_t image_st
             symbol->st_size == sizeof(void *)) {
             char *name = names + symbol->st_name;
             uintptr_t addr = find_function(name);
+
             if (addr && symbol->st_value >= image_start && symbol->st_value <= image_end) {
                 *((uintptr_t *)symbol->st_value) = addr;
             }
         }
     }
-
     return 0;
 }
 
@@ -299,57 +302,60 @@ bind_functions(struct Env *env, uint8_t *binary, size_t size, uintptr_t image_st
 static int
 load_icode(struct Env *env, uint8_t *binary, size_t size) {
     // LAB 3: Your code here
-    struct Elf *segments = (struct Elf*) binary;
-    if (segments->e_magic != ELF_MAGIC) {
+    struct Elf *elf = (struct Elf *) binary;
+    if (elf->e_magic != ELF_MAGIC) {
         cprintf("Incorrect format of ELF file");
         return -E_INVALID_EXE;
     }
 
-    if (segments->e_shentsize != sizeof (struct Secthdr)) {
+    if (elf->e_shentsize != sizeof (struct Secthdr)) {
         cprintf("Incorrect section size");
         return -E_INVALID_EXE;
     }
 
-    if (segments->e_shstrndx >= segments->e_shnum) {
+    if (elf->e_shstrndx >= elf->e_shnum) {
         cprintf("Incorrect index of string section");
         return -E_INVALID_EXE;
     }
 
-    if (segments->e_phentsize != sizeof (struct Proghdr)) {
+    if (elf->e_phentsize != sizeof (struct Proghdr)) {
         cprintf("Incorrect size of program headers");
         return -E_INVALID_EXE;
     }
 
-    #ifdef CONFIG_KSPACE
-        uintptr_t image_start = 0;
-        bool start_set = 0;
-        uintptr_t image_end = 0;
-    #endif
+#ifdef CONFIG_KSPACE
+    uintptr_t image_start = 0;
+    bool start_set = 0;
+    uintptr_t image_end = 0;
+#endif
     switch_address_space(&env->address_space);
-    struct Proghdr *ph_array = (struct Proghdr *)(binary + segments->e_phoff);
-    for (size_t i = 0; i < segments->e_phnum; i++) {
+    struct Proghdr *ph_array = (struct Proghdr *)(binary + elf->e_phoff);
+    for (size_t i = 0; i < elf->e_phnum; i++) {
         struct Proghdr *ph = ph_array + i;
         if (ph->p_type != ELF_PROG_LOAD)
             continue;
 
         void *src = binary + ph->p_offset;
         void *dst = (void *)(ph->p_va);
+
         if (ph->p_filesz > ph->p_memsz) {
-            cprintf("Error. Incorrect filesz of section");
+            cprintf("Incorrect filesz of a section");
             return -E_INVALID_EXE;
         }
 
         if (src + ph->p_filesz > (void *)binary + size || src < (void *)binary)
             continue;
 
-        #ifdef CONFIG_KSPACE
-            if (!start_set || (uintptr_t) dst < image_start) {
-                image_start = (uintptr_t) dst;
-                start_set = 1;
-            }
-            if (image_end < (uintptr_t)(dst + ph->p_memsz))
-                image_end = (uintptr_t)(dst + ph->p_memsz);
-        #endif
+#ifdef CONFIG_KSPACE
+        if (!start_set || (uintptr_t) dst < image_start) {
+            image_start = (uintptr_t) dst;
+            start_set = 1;
+        }
+        if (image_end < (uintptr_t)(dst + ph->p_memsz))
+            image_end = (uintptr_t)(dst + ph->p_memsz);
+#endif
+        map_region(&env->address_space, ROUNDDOWN((uintptr_t) dst, PAGE_SIZE),
+            NULL, 0, ROUNDUP((uintptr_t)ph->p_memsz, PAGE_SIZE), PROT_RWX | PROT_USER_ | ALLOC_ZERO);
 
         memcpy(dst, src, ph->p_filesz);
         memset(dst + ph->p_filesz, 0, ph->p_memsz - ph->p_filesz);
@@ -359,17 +365,12 @@ load_icode(struct Env *env, uint8_t *binary, size_t size) {
         NULL, 0, USER_STACK_SIZE, PROT_R | PROT_W | PROT_USER_ | ALLOC_ZERO);
 
     switch_address_space(&env->address_space);
-    env->env_tf.tf_rip = segments->e_entry;
 
-    #ifdef CONFIG_KSPACE
-        bind_functions(env, binary, size, image_start, image_end);
+    env->env_tf.tf_rip = elf->e_entry;
 
-        // LAB 8: Your code here
-        void *stack = kzalloc_region(USER_STACK_SIZE);
-        map_region(&(env->address_space), (uintptr_t) (USER_STACK_TOP - USER_STACK_SIZE),
-            &kspace, (uintptr_t) stack, USER_STACK_SIZE, PROT_R | PROT_W | PROT_USER_);
-    #endif
-
+#ifdef CONFIG_KSPACE
+    bind_functions(env, binary, size, image_start, image_end);
+#endif
     return 0;
 }
 
@@ -386,13 +387,16 @@ env_create(uint8_t *binary, size_t size, enum EnvType type) {
     struct Env *env;
     int status = env_alloc(&env, 0, type);
     if (status < 0)
-        panic("Error. Can't allocate new environment : %i", status);
+        panic("Can't allocate new environment : %i", status);
 
     status = load_icode(env, binary, size);
     if (status < 0)
-        panic("Error. Could not load executable : %i", status);
+        panic("Could not load executable : %i", status);
+
     env->binary = binary;
     env->env_type = type;
+    if (type == ENV_TYPE_FS)
+        env->env_tf.tf_rflags |= FL_IOPL_3;
 }
 
 
@@ -430,12 +434,12 @@ env_destroy(struct Env *env) {
     /* If env is currently running on other CPUs, we change its state to
      * ENV_DYING. A zombie environment will be freed the next time
      * it traps to the kernel. */
+
+    // LAB 3: Your code here
     env->env_status = ENV_DYING;
     env_free(env);
-    if (env == curenv) {
+    if (env == curenv)
         sched_yield();
-    }
-    // LAB 3: Your code here
     // LAB 8: Your code here (set in_page_fault = 0)
     in_page_fault = 0;
 }
@@ -522,13 +526,16 @@ env_run(struct Env *env) {
     }
 
     // LAB 3: Your code here
+    // LAB 8: Your code here
+
     if (curenv) {
         if (curenv->env_status == ENV_RUNNING)
             curenv->env_status = ENV_RUNNABLE;
+        // If ENV_NOT_RUNNABLE than nothing shall be done
     }
 
     if (env->env_status != ENV_RUNNABLE)
-        panic("Error. Scheduled process is not runnable");
+        panic("Scheduled process is not runnable");
 
     curenv = env;
     curenv->env_status = ENV_RUNNING;
@@ -536,7 +543,6 @@ env_run(struct Env *env) {
 
     switch_address_space(&curenv->address_space);
     env_pop_tf(&curenv->env_tf);
-    // LAB 8: Your code here
 
     while(1) {}
 }

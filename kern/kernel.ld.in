@@ -13,11 +13,11 @@ SECTIONS
     obj/kern/bootstrap.o (.text .data .bss)
   }
 
-  . = @KERNSTART@ + @KERNPHYSSTART@;
+  . = @KERNSTART@;
 
   /* AT(...) gives the load address of this section, which tells
      the boot loader where to load the kernel in physical memory */
-  .text : AT(@KERNPHYSSTART@) {
+  .text : AT(0x01600000) {
     __text_start = .;
     *(EXCLUDE_FILE(*obj/kern/bootstrap.o) .text .stub .text.* .gnu.linkonce.t.*)
     . = ALIGN(8);
