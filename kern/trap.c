@@ -2,6 +2,7 @@
 #include <inc/x86.h>
 #include <inc/assert.h>
 #include <inc/string.h>
+#include <inc/vsyscall.h>
 
 #include <kern/pmap.h>
 #include <kern/trap.h>
@@ -13,6 +14,7 @@
 #include <kern/kclock.h>
 #include <kern/picirq.h>
 #include <kern/timer.h>
+#include <kern/vsyscall.h>
 #include <kern/traceopt.h>
 
 static struct Taskstate ts;
@@ -99,6 +101,7 @@ trapname(int trapno) {
 
 void clock_thdlr(void);
 void timer_thdlr(void);
+
 void divide_thdlr(void);
 void debug_thdlr(void);
 void nmi_thdlr(void);
@@ -118,6 +121,7 @@ void dblflt_thdlr(void);
 void mchk_thdlr(void);
 void align_thdlr(void);
 void simderr_thdlr(void);
+
 void kbd_thdlr(void);
 void serial_thdlr(void);
 
@@ -125,7 +129,6 @@ void
 trap_init(void) {
     // LAB 4: Your code here
     //idt[IRQ_OFFSET + IRQ_CLOCK] = GATE(0, GD_KT, clock_thdlr, 0);
-
     // LAB 5: Your code here
     //idt[IRQ_OFFSET + IRQ_TIMER] = GATE(0, GD_KT, timer_thdlr, 0);
 
@@ -151,6 +154,7 @@ trap_init(void) {
     idt[T_MCHK]  = GATE(0, GD_KT, (uint64_t)mchk_thdlr, 0);
     idt[T_SIMDERR]  = GATE(0, GD_KT, (uint64_t)simderr_thdlr, 0);
     idt[T_SYSCALL]  = GATE(0, GD_KT, (uint64_t)syscall_thdlr, 3);
+
     idt[IRQ_OFFSET + IRQ_CLOCK] = GATE(0, GD_KT, (uint64_t)clock_thdlr, 0);
     idt[IRQ_OFFSET + IRQ_TIMER] = GATE(0, GD_KT, (uint64_t)timer_thdlr, 0);
 
@@ -300,15 +304,14 @@ trap_dispatch(struct Trapframe *tf) {
         return;
     case IRQ_OFFSET + IRQ_TIMER:
     case IRQ_OFFSET + IRQ_CLOCK:
+        // LAB 12: Your code here
         // LAB 5: Your code here
         timer_for_schedule->handle_interrupts();
-
-        // LAB 4: Your code here
+        vsys[VSYS_gettime] = gettime();
         sched_yield();
-        
         return;
         /* Handle keyboard and serial interrupts. */
-    // LAB 11: Your code here
+        // LAB 11: Your code here
     case IRQ_OFFSET + IRQ_KBD:
         kbd_intr();
         sched_yield();
@@ -473,7 +476,6 @@ page_fault_handler(struct Trapframe *tf) {
                     tf->tf_err & FEC_R ? 'R' : '-',
                     tf->tf_err & FEC_I ? 'I' : '-');
         }
-        in_page_fault = 0;
         user_mem_assert(curenv, (void *)tf->tf_rsp, sizeof(struct UTrapframe), PROT_W | PROT_USER_);
         env_destroy(curenv);
     }
@@ -490,11 +492,12 @@ page_fault_handler(struct Trapframe *tf) {
         ursp = tf->tf_rsp - sizeof(uintptr_t);
     else
         ursp = USER_EXCEPTION_STACK_TOP;
+
     ursp -= sizeof(struct UTrapframe);
     user_mem_assert(curenv, (void *)ursp, sizeof(struct UTrapframe), PROT_W);
 
     /* Build local copy of UTrapframe */
-    // LAB 9: Your code here:
+    // LAB 9: Your code here:   
     struct UTrapframe utf;
     utf.utf_fault_va = va;
     utf.utf_err      = tf->tf_err;
@@ -502,8 +505,8 @@ page_fault_handler(struct Trapframe *tf) {
     utf.utf_rip      = tf->tf_rip;
     utf.utf_rflags   = tf->tf_rflags;
     utf.utf_rsp      = tf->tf_rsp;
-    tf->tf_rsp       = ursp;
-    tf->tf_rip       = (uintptr_t)curenv->env_pgfault_upcall;
+    tf->tf_rsp        = ursp;
+    tf->tf_rip        = (uintptr_t)curenv->env_pgfault_upcall;
 
     /* And then copy it userspace (nosan_memcpy) */
     // LAB 9: Your code here:
@@ -512,10 +515,10 @@ page_fault_handler(struct Trapframe *tf) {
     nosan_memcpy((void *)(ursp), (void *)&utf, sizeof(struct UTrapframe));
     set_wp(1);
     switch_address_space(old);
-
     /* Reset in_page_fault flag */
     // LAB 9: Your code here:
-    in_page_fault = 0;
+    if (envs->env_tf.tf_trapno == T_PGFLT)
+        in_page_fault = 0;
 
     /* Rerun current environment */
     // LAB 9: Your code here:

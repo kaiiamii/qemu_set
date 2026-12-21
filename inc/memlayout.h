@@ -3,6 +3,7 @@
 
 #ifndef __ASSEMBLER__
 #include <inc/types.h>
+#include <inc/vsyscall.h>
 #include <inc/mmu.h>
 #endif /* not __ASSEMBLER__ */
 
@@ -34,22 +35,22 @@
  *                     |                              | RW/--
  *                     |   Remapped Physical Memory   | RW/--
  *                     |                              | RW/--
- * KERN_BASE_ADDR,-->  +------------------------------+ 0x8040000000          <--+
+ * KERN_BASE_ADDR,-->  +------------------------------+ 0x8040000000    --+
  * KERN_STACK_TOP      |     CPU0's Kernel Stack      | RW/--  KERN_STACK_SIZE   |
- *                     | - - - - - - - - - - - - - - -|                          |
+ *                     | - - - - - - - - - - - - - - -|                   |
  *                     |      Invalid Memory (*)      | --/--  KERN_STACK_GAP    |
- *                     +------------------------------+                          |
- * KERN_PF_STACK_TOP-> |       CPU0's #PF Stack       | RW/--  KERN_PF_STACK_SIZE|
- *                     | - - - - - - - - - - - - - - -|                          |
+ *                     +------------------------------+                   |
+ *    KERN_PF_STACK_TOP      |       CPU0's #PF Stack       | RW/--  KERN_PF_STACK_SIZE |
+ *                     | - - - - - - - - - - - - - - -|                   |
  *                     |      Invalid Memory (*)      | --/--  KERN_STACK_GAP    |
- *                     +------------------------------+                          |
+ *                     +------------------------------+                   |
  *                     |     CPU1's Kernel Stack      | RW/--  KERN_STACK_SIZE   |
- *                     | - - - - - - - - - - - - - - -|                   HUGE_PAGE_SIZE
+ *                     | - - - - - - - - - - - - - - -|                 HUGE_PAGE_SIZE
  *                     |      Invalid Memory (*)      | --/--  KERN_STACK_GAP    |
- *                     +------------------------------+                          |
- *                     :              .               :                          |
- *                     :              .               :                          |
- *  KERN_HEAP_END -->  +------------------------------+ 0x803fe00000          <--+
+ *                     +------------------------------+                   |
+ *                     :              .               :                   |
+ *                     :              .               :                   |
+ *  KERN_HEAP_END -->  +------------------------------+ 0x803fe00000    --+
  *                     |       Memory-mapped I/O      | RW/--  HUGE_PAGE_SIZE
  * MAX_USER_READABLE, KERN_HEAP_START -->  +------------------------------+ 0x803fc00000
  *                     |          RO PAGES            | R-/R-
@@ -64,7 +65,7 @@
  *                     .                              .
  *                     .                              .
  * MAX_USER_ADDRESS,               .                              .
- *USER_EXCEPTION_STACK_TOP +--------------------------+ 0x8000000000
+ *USER_EXCEPTION_STACK_TOP +-_------------------------+ 0x8000000000
  *                     |     User Exception Stack     | RW/RW  PAGE_SIZE
  *                     +------------------------------+ 0x7ffffff000
  *                     |       Empty Memory (*)       | --/--  PAGE_SIZE
@@ -101,7 +102,7 @@
 #define KERN_BASE_ADDR 0x8040000000
 /* Kernel main core base address in physical memory
  * (this *should* be defined as a literal number) */
-#define KERN_START_OFFSET 0x02100000
+#define KERN_START_OFFSET 0x01600000
 
 /* At IOPHYSMEM (640K) there is a 384K hole for I/O.  From the kernel,
  * IOPHYSMEM can be addressed at KERN_BASE_ADDR + IOPHYSMEM.  The hole ends
@@ -135,7 +136,7 @@
  */
 
 /* User read-only virtual page table (see 'uvpt' below) */
-#define UVPT_INDEX 255ULL
+#define UVPT_INDEX 2ULL
 #define UVPT       (UVPT_INDEX << PML4_SHIFT)
 #define UVPD       (UVPT + (UVPT_INDEX << PDP_SHIFT))
 #define UVPDP      (UVPD + (UVPT_INDEX << PD_SHIFT))

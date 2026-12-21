@@ -16,6 +16,7 @@
 #include <inc/env.h>
 #include <inc/memlayout.h>
 #include <inc/syscall.h>
+#include <inc/vsyscall.h>
 #include <inc/trap.h>
 #include <inc/fs.h>
 #include <inc/fd.h>
@@ -37,6 +38,7 @@ void umain(int argc, char **argv);
 
 /* libmain.c or entry.S */
 extern const char *binaryname;
+extern const volatile int vsys[];
 extern const volatile struct Env *thisenv;
 extern const volatile struct Env envs[NENV];
 
@@ -65,10 +67,10 @@ char *readline(const char *buf);
 #define PROT_W       0x2 /* Writable */
 #define PROT_R       0x4 /* Readable (mostly ignored) */
 #define PROT_RW      (PROT_R | PROT_W)
-#define PROT_WC      0x8   /* Write-combining */
-#define PROT_CD      0x18  /* Cache disable */
-#define PROT_SHARE   0x40  /* Shared copy flag */
-#define PROT_LAZY    0x80  /* Copy-on-Write flag */
+#define PROT_WC      0x8 /* Write-combining */
+#define PROT_CD      0x18 /* Cache disable */
+#define PROT_SHARE   0x40 /* Shared copy flag */
+#define PROT_LAZY    0x80 /* Copy-on-Write flag */
 #define PROT_COMBINE 0x100 /* Combine old and new priviliges */
 #define PROT_AVAIL   0xA00 /* Free-to-use flags, available for applications */
 /* (mapped directly to page table unused flags) */
@@ -88,11 +90,12 @@ int sys_env_set_pgfault_upcall(envid_t env, void *upcall);
 int sys_alloc_region(envid_t env, void *pg, size_t size, int perm);
 int sys_map_region(envid_t src_env, void *src_pg,
                    envid_t dst_env, void *dst_pg, size_t size, int perm);
-int sys_map_physical_region(uintptr_t pa, envid_t dst_env,
-                            void *dst_pg, size_t size, int perm);
 int sys_unmap_region(envid_t env, void *pg, size_t size);
 int sys_ipc_try_send(envid_t to_env, uint64_t value, void *pg, size_t size, int perm);
 int sys_ipc_recv(void *rcv_pg, size_t size);
+int sys_gettime(void);
+
+int vsys_gettime(void);
 
 /* This must be inlined. Exercise for reader: why? */
 static inline envid_t __attribute__((always_inline))
@@ -116,7 +119,6 @@ envid_t sfork(void);
 /* uvpt.c */
 int foreach_shared_region(int (*fun)(void *start, void *end, void *arg), void *arg);
 pte_t get_uvpt_entry(void *addr);
-uintptr_t get_phys_addr(void *va);
 int get_prot(void *va);
 bool is_page_dirty(void *va);
 bool is_page_present(void *va);
