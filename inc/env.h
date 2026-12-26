@@ -57,7 +57,7 @@ struct AddressSpace {
     struct Page *root; /* root node of address space tree */
 };
 
-
+#define ENV_WORKPATH_MAX 1024
 struct Env {
     struct Trapframe env_tf; /* Saved registers */
     struct Env *env_link;    /* Next free Env */
@@ -82,6 +82,10 @@ struct Env {
     uint32_t env_ipc_value;  /* Data value sent to us */
     envid_t env_ipc_from;    /* envid of the sender */
     int env_ipc_perm;        /* Perm of page mapping received */
+    /* Current working directory of the environment. */
+    char workpath[ENV_WORKPATH_MAX];
+    uint16_t env_uid;
+    uint16_t env_gid;
 };
 
 #endif /* !JOS_INC_ENV_H */

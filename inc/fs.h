@@ -33,19 +33,33 @@ typedef uint32_t blockno_t;
 #define TSTBIT(v, n) ((v)[(n / 32)] & (1U << ((n) % 32)))
 
 struct File {
-    char f_name[MAXNAMELEN]; /* filename */
-    off_t f_size;            /* file size in bytes */
-    uint32_t f_type;         /* file type */
+    char f_name[MAXNAMELEN];
+    off_t f_size;
+    uint16_t f_type;
+    uint16_t f_perm;
+    uint16_t f_uid;
+    uint16_t f_gid;
 
-    /* Block pointers. */
-    /* A block is allocated iff its value is != 0. */
-    blockno_t f_direct[NDIRECT]; /* direct blocks */
-    blockno_t f_indirect;        /* indirect block */
+    blockno_t f_direct[NDIRECT];
+    blockno_t f_indirect;
 
-    /* Pad out to 256 bytes; must do arithmetic in case we're compiling
-     * fsformat on a 64-bit machine. */
-    uint8_t f_pad[256 - MAXNAMELEN - 8 - 4 * NDIRECT - 4];
-} __attribute__((packed)); /* required only on some 64-bit machines */
+    uint8_t f_pad[256 - MAXNAMELEN - 12 - 4 * NDIRECT - 4];
+} __attribute__((packed));
+
+#define PERM_READ  4
+#define PERM_WRITE 2
+#define PERM_EXEC  1
+
+#define PERM_OX  0x001
+#define PERM_OW  0x002
+#define PERM_OR  0x004
+#define PERM_GX  0x008
+#define PERM_GW  0x010
+#define PERM_GR  0x020
+#define PERM_UX  0x040
+#define PERM_UW  0x080
+#define PERM_UR  0x100
+#define PERM_ALL 0x1FF
 
 /* An inode block contains exactly BLKFILES 'struct File's */
 #define BLKFILES (BLKSIZE / sizeof(struct File))
@@ -75,7 +89,11 @@ enum {
     FSREQ_STAT,
     FSREQ_FLUSH,
     FSREQ_REMOVE,
-    FSREQ_SYNC
+    FSREQ_SYNC,
+    FSREQ_RMDIR,
+    FSREQ_CHDIR,
+    FSREQ_CHMOD,
+    FSREQ_CHOWN
 };
 
 union Fsipc {
@@ -106,6 +124,9 @@ union Fsipc {
         char ret_name[MAXNAMELEN];
         off_t ret_size;
         int ret_isdir;
+        uint16_t ret_perm;
+        uint16_t ret_uid;
+        uint16_t ret_gid;
     } statRet;
     struct Fsreq_flush {
         int req_fileid;
@@ -113,7 +134,22 @@ union Fsipc {
     struct Fsreq_remove {
         char req_path[MAXPATHLEN];
     } remove;
+    struct Fsreq_rmdir {
+        char req_path[MAXPATHLEN];
+    } rmdir;
+    struct Fsreq_chdir {
+        char req_path[MAXPATHLEN];
+    } chdir;
+    struct Fsreq_chmod {
+        char req_path[MAXPATHLEN];
+        uint16_t req_perm;
+    } chmod;
 
+    struct Fsreq_chown {
+        char req_path[MAXPATHLEN];
+        uint16_t req_uid;
+        uint16_t req_gid;
+    } chown;
     /* Ensure Fsipc is one page */
     char _pad[PAGE_SIZE];
 };

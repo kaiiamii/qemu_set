@@ -68,7 +68,7 @@ open(const char *path, int mode) {
     int res;
     struct Fd *fd;
 
-    if (strlen(path) >= MAXPATHLEN)
+    if (!path || !path[0] || strnlen(path, MAXPATHLEN) >= MAXPATHLEN)
         return -E_BAD_PATH;
 
 
@@ -108,28 +108,28 @@ devfile_flush(struct Fd *fd) {
 static ssize_t
 devfile_read(struct Fd *fd, void *buf, size_t n) {
     /* Make an FSREQ_READ request to the file system server after
-   * filling fsipcbuf.read with the request arguments.  The
-   * bytes read will be written back to fsipcbuf by the file
-   * system server. */
+     * filling fsipcbuf.read with the request arguments.  The
+     * bytes read will be written back to fsipcbuf by the file
+     * system server. */
 
     // LAB 10: Your code here:
-    size_t i;
-    for (i = 0; i < n;) {
+    size_t res0 = 0;
+    while (res0 < n) {
         fsipcbuf.read.req_fileid = fd->fd_file.id;
-        fsipcbuf.read.req_n = n;
+        fsipcbuf.read.req_n = n - res0;
 
-        int ret;
-        if ((ret = fsipc(FSREQ_READ, NULL)) <= 0)
-            return ret ? ret : i;
+        int ret = fsipc(FSREQ_READ, NULL);
+        if (ret < 0)
+            return ret;
+        if (ret == 0)
+            break;
 
-        memcpy(buf, fsipcbuf.readRet.ret_buf, ret);
-
-        buf += ret;
-        i += ret;
+        memcpy((char *)buf + res0, fsipcbuf.readRet.ret_buf, ret);
+        res0 += ret;
     }
-    return i;
-}
 
+    return res0;
+}
 /* Write at most 'n' bytes from 'buf' to 'fd' at the current seek position.
  *
  * Returns:
@@ -137,29 +137,35 @@ devfile_read(struct Fd *fd, void *buf, size_t n) {
  *   < 0 on error. */
 static ssize_t
 devfile_write(struct Fd *fd, const void *buf, size_t n) {
-    /* Make an FSREQ_WRITE request to the file system server.  Be
-   * careful: fsipcbuf.write.req_buf is only so large, but
-   * remember that write is always allowed to write *fewer*
-   * bytes than requested. */
-    // LAB 10: Your code here:
-    size_t i;
-    for (i = 0; i < n;) {
-        size_t next = MIN(n, sizeof(fsipcbuf.write.req_buf));
+    /* Make an FSREQ_WRITE request to the file system server. Be
+     * careful: fsipcbuf.write.req_buf is only so large, but
+     * remember that write is always allowed to write *fewer*
+     * bytes than requested, so that multiple IPC requests are
+     * potentially required. */
 
-        memcpy(fsipcbuf.write.req_buf, buf, next);
+    // LAB 10: Your code here:
+    size_t res0 = 0;
+    while (res0 < n) {
+        // вз с сервером ФС проиходит чрез страницу в ней (буфер передачи соо=соо)
+        // делим на куски по 4088 байт (первые 8 из 4096 заняты)
+        // 
+        size_t next = MIN(n - res0, sizeof(fsipcbuf.write.req_buf));
+        memcpy(fsipcbuf.write.req_buf, (const char *)buf + res0, next);
         fsipcbuf.write.req_fileid = fd->fd_file.id;
         fsipcbuf.write.req_n = next;
 
-        int ret;
-        if ((ret = fsipc(FSREQ_WRITE, NULL)) < 0)
+        // отправка фс поочереди
+        int ret = fsipc(FSREQ_WRITE, NULL);
+        if (ret < 0)
             return ret;
+        if (ret == 0)
+            break;
 
-        buf += ret;
-        i += ret;
+        res0 += ret;
     }
-    return i;
-}
 
+    return res0;
+}
 /* Get file information */
 static int
 devfile_stat(struct Fd *fd, struct Stat *st) {
@@ -170,6 +176,10 @@ devfile_stat(struct Fd *fd, struct Stat *st) {
     strcpy(st->st_name, fsipcbuf.statRet.ret_name);
     st->st_size = fsipcbuf.statRet.ret_size;
     st->st_isdir = fsipcbuf.statRet.ret_isdir;
+
+    st->st_perm = fsipcbuf.statRet.ret_perm;
+    st->st_uid = fsipcbuf.statRet.ret_uid;
+    st->st_gid = fsipcbuf.statRet.ret_gid;
 
     return 0;
 }
@@ -183,6 +193,17 @@ devfile_trunc(struct Fd *fd, off_t newsize) {
     return fsipc(FSREQ_SET_SIZE, NULL);
 }
 
+/* Remove an empty directory. */
+int
+rmdir(const char *dirname) {
+    if (!dirname || !dirname[0] ||
+        strnlen(dirname, MAXPATHLEN) >= MAXPATHLEN)
+        return -E_BAD_PATH;
+
+    strcpy(fsipcbuf.rmdir.req_path, dirname);
+
+    return fsipc(FSREQ_RMDIR, NULL);
+}
 /* Synchronize disk with buffer cache */
 int
 sync(void) {
@@ -190,4 +211,37 @@ sync(void) {
      * by writing any dirty blocks in the buffer cache. */
 
     return fsipc(FSREQ_SYNC, NULL);
+}
+
+/* Change the current working directory. */
+int
+chdir(const char *path) {
+    if (!path || !path[0] ||
+        strnlen(path, MAXPATHLEN) >= MAXPATHLEN)
+        return -E_BAD_PATH;
+
+    strcpy(fsipcbuf.chdir.req_path, path);
+
+    return fsipc(FSREQ_CHDIR, NULL);
+}
+
+int
+chmod(const char *path, uint16_t perm) {
+    if (strlen(path) >= MAXPATHLEN)
+        return -E_BAD_PATH;
+
+    strcpy(fsipcbuf.chmod.req_path, path);
+    fsipcbuf.chmod.req_perm = perm & PERM_ALL;
+    return fsipc(FSREQ_CHMOD, NULL);
+}
+
+int
+chown(const char *path, uint16_t uid, uint16_t gid) {
+    if (strlen(path) >= MAXPATHLEN)
+        return -E_BAD_PATH;
+
+    strcpy(fsipcbuf.chown.req_path, path);
+    fsipcbuf.chown.req_uid = uid;
+    fsipcbuf.chown.req_gid = gid;
+    return fsipc(FSREQ_CHOWN, NULL);
 }

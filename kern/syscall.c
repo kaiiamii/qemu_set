@@ -22,7 +22,28 @@ sys_cputs(const char *s, size_t len) {
     // LAB 8: Your code here
 
     /* Check that the user has permission to read memory [s, s+len).
-    * Destroy the environment if not. */
+     * Destroy the environment if not. */
+
+    /* Guard against pointer arithmetic overflow: s + len must not wrap
+     * around the address space. Otherwise a crafted (s, len) pair could
+     * bypass the range checks that user_mem_assert performs internally. */
+    if (len > (uintptr_t)-1 - (uintptr_t)s)
+        return -E_INVAL;
+
+    /* cprintf formats with "%.*s", whose precision argument is an int.
+     * If len does not fit into int, the cast (int)len below would
+     * silently truncate to a (possibly negative) value. */
+    if (len > (size_t)0x7fffffff)
+        return -E_INVAL;
+
+#ifdef SANITIZE_SHADOW_BASE
+    /* ROUNDUP(len + 1, 4096) is computed in size_t; make sure the
+     * addition itself cannot overflow. */
+    if (len > (size_t)-1 - 4096)
+        return -E_INVAL;
+    platform_asan_unpoison((void *)s, ROUNDUP(len + 1, 4096));
+#endif
+
     user_mem_assert(curenv, s, len, PROT_R | PROT_USER_);
     cprintf("%.*s", (int)len, s);
     return 0;
@@ -33,13 +54,54 @@ sys_cputs(const char *s, size_t len) {
 static int
 sys_cgetc(void) {
     // LAB 8: Your code here
+
     return cons_getc();
+}
+
+/* Set a working directory validated by the filesystem server. */
+static int
+sys_env_set_workpath(envid_t envid, const char *path,
+                     size_t len) {
+    struct Env *env = NULL;
+    char tmp[ENV_WORKPATH_MAX];
+
+    /* Only the FS server may change a validated working path. */
+    if (curenv->env_type != ENV_TYPE_FS)
+        return -E_INVAL;
+
+    if (!envid || envid2env(envid, &env, false) < 0)
+        return -E_BAD_ENV;
+
+    /* Validate the user memory range. */
+    if (!path || len < 2 || len > sizeof(tmp))
+        return -E_INVAL;
+
+    if ((uintptr_t)path >= MAX_USER_ADDRESS ||
+        len > MAX_USER_ADDRESS - (uintptr_t)path)
+        return -E_INVAL;
+
+    user_mem_assert(curenv, path, len,
+                    PROT_R | PROT_USER_);
+
+    nosan_memcpy(tmp, path, len);
+
+    /* The path must be absolute and null-terminated. */
+    if (tmp[0] != '/' ||
+        tmp[len - 1] != '\0' ||
+        strnlen(tmp, len) != len - 1)
+        return -E_BAD_PATH;
+
+    memset(env->workpath, 0, sizeof(env->workpath));
+    memcpy(env->workpath, tmp, len);
+
+    return 0;
 }
 
 /* Returns the current environment's envid. */
 static envid_t
 sys_getenvid(void) {
     // LAB 8: Your code here
+
     return curenv->env_id;
 }
 
@@ -47,8 +109,7 @@ sys_getenvid(void) {
  *
  *  Returns 0 on success, < 0 on error.  Errors are:
  *  -E_BAD_ENV if environment envid doesn't currently exist,
- *      or the caller doesn't have permission to change envid.
- */
+ *      or the caller doesn't have permission to change envid. */
 static int
 sys_env_destroy(envid_t envid) {
     // LAB 8: Your code here.
@@ -115,6 +176,7 @@ sys_env_set_status(envid_t envid, int status) {
      * envid's status. */
 
     // LAB 9: Your code here
+
     struct Env* env;
     if (envid2env(envid, &env, 1))
         return -E_BAD_ENV;
@@ -137,6 +199,7 @@ sys_env_set_status(envid_t envid, int status) {
 static int
 sys_env_set_pgfault_upcall(envid_t envid, void *func) {
     // LAB 9: Your code here:
+
     struct Env* env;
     if (envid2env(envid, &env, 1))
         return -E_BAD_ENV;
@@ -145,20 +208,21 @@ sys_env_set_pgfault_upcall(envid_t envid, void *func) {
     return 0;
 }
 
+
 /* Allocate a region of memory and map it at 'va' with permission
  * 'perm' in the address space of 'envid'.
  * The page's contents are set to 0.
  * If a page is already mapped at 'va', that page is unmapped as a
  * side effect.
- * 
+ *
  * This call should work with or without ALLOC_ZERO/ALLOC_ONE flags
  * (set them if they are not already set)
- * 
+ *
  * It allocates memory lazily so you need to use map_region
  * with PROT_LAZY and ALLOC_ONE/ALLOC_ZERO set.
- * 
+ *
  * Don't forget to set PROT_USER_
- * 
+ *
  * PROT_ALL is useful for validation.
  *
  * Return 0 on success, < 0 on error.  Errors are:
@@ -171,11 +235,14 @@ sys_env_set_pgfault_upcall(envid_t envid, void *func) {
 static int
 sys_alloc_region(envid_t envid, uintptr_t addr, size_t size, int perm) {
     // LAB 9: Your code here:
+
     struct Env* env;
     if (envid2env(envid, &env, 1))
         return -E_BAD_ENV;
 
-    if (CLASS_MASK(0) & addr || addr > MAX_USER_ADDRESS || perm & ~PROT_ALL)
+    if (CLASS_MASK(0) & addr)
+        return -E_INVAL;
+    if ( (addr > MAX_USER_ADDRESS) )
         return -E_INVAL;
 
     perm |= PROT_LAZY;
@@ -195,7 +262,7 @@ sys_alloc_region(envid_t envid, uintptr_t addr, size_t size, int perm) {
  * at 'dstva' in dstenvid's address space with permission 'perm'.
  * Perm has the same restrictions as in sys_alloc_region, except
  * that it also does not supprt ALLOC_ONE/ALLOC_ONE flags.
- * 
+ *
  * You only need to check alignment of addresses, perm flags and
  * that addresses are a part of user space. Everything else is
  * already checked inside map_region().
@@ -215,6 +282,7 @@ static int
 sys_map_region(envid_t srcenvid, uintptr_t srcva,
                envid_t dstenvid, uintptr_t dstva, size_t size, int perm) {
     // LAB 9: Your code here
+
     struct Env* srcenv;
     if (envid2env(srcenvid, &srcenv, 1))
         return -E_BAD_ENV;
@@ -244,6 +312,7 @@ sys_unmap_region(envid_t envid, uintptr_t va, size_t size) {
     /* Hint: This function is a wrapper around unmap_region(). */
 
     // LAB 9: Your code here
+
     struct Env* env;
     if (envid2env(envid, &env, 1))
         return -E_BAD_ENV;
@@ -255,9 +324,44 @@ sys_unmap_region(envid_t envid, uintptr_t va, size_t size) {
     return 0;
 }
 
+/* Map region of physical memory to the userspace address.
+ * This is meant to be used by the userspace drivers, of which
+ * the only one currently is the filesystem server.
+ *
+ * Return 0 on succeeds, < 0 on error. Erros are:
+ *  -E_BAD_ENV if environment envid doesn't currently exist,
+ *      or the caller doesn't have permission to change envid.
+ *  -E_BAD_ENV if is not a filesystem driver (ENV_TYPE_FS).
+ *  -E_INVAL if va >= MAX_USER_ADDRESS, or va is not page-aligned.
+ *  -E_INVAL if pa is not page-aligned.
+ *  -E_INVAL if size is not page-aligned.
+ *  -E_INVAL if prem contains invalid flags
+ *     (including PROT_SHARE, PROT_COMBINE or PROT_LAZY).
+ *  -E_NO_MEM if address does not exist.
+ *  -E_NO_ENT if address is already used. */
+static int
+sys_map_physical_region(uintptr_t pa, envid_t envid, uintptr_t va, size_t size, int perm) {
+    struct Env *env;
+    if (envid2env(envid, &env, 1) < 0)
+        return -E_BAD_ENV;
+
+    if (env->env_type != ENV_TYPE_FS)
+        return -E_BAD_ENV;
+
+    if (va >= MAX_USER_ADDRESS || PAGE_OFFSET(va) ||
+        PAGE_OFFSET(pa) || PAGE_OFFSET(size) ||
+        size > MAX_USER_ADDRESS - va)
+        return -E_INVAL;
+
+    if ((perm & ~PROT_ALL) || (perm & (PROT_SHARE | PROT_COMBINE | PROT_LAZY)))
+        return -E_INVAL;
+
+    return map_physical_region(&env->address_space, va, pa, size, perm | PROT_USER_ | MAP_USER_MMIO);
+}
+
 /* Try to send 'value' to the target env 'envid'.
  * If srcva < MAX_USER_ADDRESS, then also send region currently mapped at 'srcva',
- * so receiver also gets mapping.
+ * so that receiver gets mapping.
  *
  * The send fails with a return value of -E_IPC_NOT_RECV if the
  * target is not blocked, waiting for an IPC.
@@ -277,9 +381,8 @@ sys_unmap_region(envid_t envid, uintptr_t va, size_t size) {
  *
  * If the sender wants to send a page but the receiver isn't asking for one,
  * then no page mapping is transferred, but no error occurs.
- * Send region size is the minimum of sized specified in sys_ipc_try_send() and sys_ipc_recv()
- * 
  * The ipc only happens when no errors occur.
+ * Send region size is the minimum of sized specified in sys_ipc_try_send() and sys_ipc_recv()
  *
  * Returns 0 on success, < 0 on error.
  * Errors are:
@@ -299,6 +402,7 @@ sys_unmap_region(envid_t envid, uintptr_t va, size_t size) {
 static int
 sys_ipc_try_send(envid_t envid, uint32_t value, uintptr_t srcva, size_t size, int perm) {
     // LAB 9: Your code here
+
     struct Env* env;
     if (envid2env(envid, &env, 0))
         return -E_BAD_ENV;
@@ -344,11 +448,11 @@ sys_ipc_try_send(envid_t envid, uint32_t value, uintptr_t srcva, size_t size, in
  * Return < 0 on error.  Errors are:
  *  -E_INVAL if dstva < MAX_USER_ADDRESS but dstva is not page-aligned;
  *  -E_INVAL if dstva is valid and maxsize is 0,
- *  -E_INVAL if maxsize is not page aligned.
- */
+ *  -E_INVAL if maxsize is not page aligned. */
 static int
 sys_ipc_recv(uintptr_t dstva, uintptr_t maxsize) {
     // LAB 9: Your code here
+
     if (PAGE_OFFSET(maxsize) || 
         (dstva < MAX_USER_ADDRESS && (PAGE_OFFSET(dstva) || maxsize == 0)))
         return -E_INVAL;
@@ -364,6 +468,7 @@ sys_ipc_recv(uintptr_t dstva, uintptr_t maxsize) {
     return 0;
 }
 
+
 /*
  * This function sets trapframe and is unsafe
  * so you need:
@@ -377,12 +482,11 @@ sys_ipc_recv(uintptr_t dstva, uintptr_t maxsize) {
 static int
 sys_env_set_trapframe(envid_t envid, struct Trapframe *tf) {
     // LAB 11: Your code here
+
     struct Env* env;
     if (envid2env(envid, &env, 0))
         return -E_BAD_ENV;
-
     user_mem_assert(curenv, tf, sizeof(*tf), PROT_R | PROT_USER_);
-
     nosan_memcpy(&env->env_tf, tf, sizeof(*tf));
     env->env_tf.tf_ds = GD_UD | 3;
     env->env_tf.tf_es = GD_UD | 3;
@@ -401,68 +505,104 @@ sys_gettime(void) {
     return gettime();
 }
 
+static int
+sys_setuid(uint16_t uid) {
+    if (curenv->env_uid != 0)
+        return -E_NO_PERM;
+
+    curenv->env_uid = uid;
+    return 0;
+}
+
+static int
+sys_setgid(uint16_t gid) {
+    if (curenv->env_uid != 0)
+        return -E_NO_PERM;
+
+    curenv->env_gid = gid;
+    return 0;
+}
 /*
  * This function return the difference between maximal
  * number of references of regions [addr, addr + size] and [addr2,addr2+size2]
  * if addr2 is less than MAX_USER_ADDRESS, or just
  * maximal number of references to [addr, addr + size]
- * 
+ *
  * Use region_maxref() here.
  */
+
 static int
 sys_region_refs(uintptr_t addr, size_t size, uintptr_t addr2, uintptr_t size2) {
     // LAB 10: Your code here
+
     if (addr2 < MAX_USER_ADDRESS) {
         int maxref1 = region_maxref(&curenv->address_space, addr, size);
         int maxref2 = region_maxref(&curenv->address_space, addr2, size2);
         return maxref1 - maxref2;
-    } else {
-        return region_maxref(&curenv->address_space, addr, size);
     }
+    return region_maxref(&curenv->address_space, addr, size);
 }
 
 /* Dispatches to the correct kernel function, passing the arguments. */
 uintptr_t
-syscall(uintptr_t syscallno, uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4, uintptr_t a5, uintptr_t a6) {
-    /* Call the function corresponding to the 'syscallno' parameter.
-     * Return any appropriate return value. */
+syscall(uintptr_t syscallno, uintptr_t a1, uintptr_t a2,
+        uintptr_t a3, uintptr_t a4, uintptr_t a5, uintptr_t a6) {
 
-    // LAB 11: Your code here
-    switch (syscallno) {
-    case SYS_cputs:
+    // LAB 8: Your code here
+    if (syscallno == SYS_cputs) {
         return sys_cputs((const char *)a1, (size_t)a2);
-    case SYS_cgetc:
+    } else if (syscallno == SYS_cgetc) {
         return sys_cgetc();
-    case SYS_getenvid:
+    } else if (syscallno == SYS_getenvid) {
         return sys_getenvid();
-    case SYS_env_destroy:
+    } else if (syscallno == SYS_env_destroy) {
         return sys_env_destroy((envid_t)a1);
-    case SYS_exofork:
+    }
+    // LAB 9: Your code here
+    else if (syscallno == SYS_exofork) {
         return sys_exofork();
-    case SYS_alloc_region:
+    } else if (syscallno == SYS_alloc_region) {
         return sys_alloc_region((envid_t)a1, a2, (size_t)a3, (int)a4);
-    case SYS_map_region:
-        return sys_map_region((envid_t) a1, a2,(envid_t)a3, a4, (size_t)a5, (int)a6);
-    case SYS_unmap_region:
-        return sys_unmap_region((envid_t) a1, a2,(size_t)a3);
-    case SYS_env_set_status:
+    } else if (syscallno == SYS_map_region) {
+        return sys_map_region((envid_t)a1, a2, (envid_t)a3, a4, (size_t)a5, (int)a6);
+    } else if (syscallno == SYS_unmap_region) {
+        return sys_unmap_region((envid_t)a1, a2, (size_t)a3);
+    } else if (syscallno == SYS_env_set_status) {
         return sys_env_set_status((envid_t)a1, (int)a2);
-    case SYS_env_set_pgfault_upcall:
-        return sys_env_set_pgfault_upcall((envid_t) a1, (void *)a2);
-    case SYS_yield:
+    } else if (syscallno == SYS_env_set_pgfault_upcall) {
+        return sys_env_set_pgfault_upcall((envid_t)a1, (void *)a2);
+    } else if (syscallno == SYS_yield) {
         sys_yield();
         return 0;
-    case SYS_ipc_try_send:
-        return sys_ipc_try_send((envid_t)a1, (uint32_t)a2, a3,(size_t)a4,(int)a5);
-    case SYS_ipc_recv:
+    } else if (syscallno == SYS_ipc_try_send) {
+        return sys_ipc_try_send((envid_t)a1, (uint32_t)a2, a3, (size_t)a4, (int)a5);
+    } else if (syscallno == SYS_ipc_recv) {
         return sys_ipc_recv(a1, a2);
-    case SYS_region_refs:
-        return sys_region_refs(a1, (size_t)a2, a3, a4);
-    case SYS_env_set_trapframe:
-        return sys_env_set_trapframe((envid_t)a1, (struct Trapframe *)a2);
-    case SYS_gettime:
-        return sys_gettime();
-    default:
-        return -E_NO_SYS;
     }
+    // LAB 10: Your code here
+
+    else if (syscallno == SYS_map_physical_region) {
+        return sys_map_physical_region(a1, (envid_t)a2, a3, (size_t)a4, (int)a5);
+    } else if (syscallno == SYS_region_refs) {
+        return sys_region_refs(a1, (size_t)a2, a3, (size_t)a4);
+    } else if (syscallno == SYS_env_set_trapframe) {
+        return sys_env_set_trapframe((envid_t)a1, (struct Trapframe *)a2);
+    }
+
+    // LAB 11: Your code here
+    // LAB 12: Your code here
+else if (syscallno == SYS_gettime) {
+    return sys_gettime();
+} else if (syscallno == SYS_env_set_workpath) {
+    return sys_env_set_workpath(
+        (envid_t)a1, (const char *)a2, (size_t)a3);
+}
+
+else if (syscallno == SYS_setuid) {
+    return sys_setuid((uint16_t)a1);
+} else if (syscallno == SYS_setgid) {
+    return sys_setgid((uint16_t)a1);
+}
+
+return -E_NO_SYS;
 }

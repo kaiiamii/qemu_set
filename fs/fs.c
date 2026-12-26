@@ -7,7 +7,8 @@
 struct Super *super;
 /* Bitmap blocks mapped in memory */
 uint32_t *bitmap;
-
+static uint16_t request_uid;
+static uint16_t request_gid;
 /****************************************************************
  *                         Super block
  ****************************************************************/
@@ -31,7 +32,7 @@ check_super(void) {
 /* Check to see if the block bitmap indicates that block 'blockno' is free.
  * Return 1 if the block is free, 0 if not. */
 bool
-block_is_free(uint32_t blockno) {
+block_is_free(blockno_t blockno) {
     if (super == 0 || blockno >= super->s_nblocks) return 0;
     if (TSTBIT(bitmap, blockno)) return 1;
     return 0;
@@ -39,7 +40,7 @@ block_is_free(uint32_t blockno) {
 
 /* Mark a block free in the bitmap */
 void
-free_block(uint32_t blockno) {
+free_block(blockno_t blockno) {
     /* Blockno zero is the null pointer of block numbers. */
     if (blockno == 0) panic("attempt to free zero block");
     SETBIT(bitmap, blockno);
@@ -60,12 +61,14 @@ alloc_block(void) {
      * super->s_nblocks blocks in the disk altogether. */
 
     // LAB 10: Your code here
-    for (blockno_t cur_block = 0; cur_block < super->s_nblocks; cur_block++)
+
+    for (blockno_t cur_block = 0; cur_block < super->s_nblocks; ++cur_block)
         if (block_is_free(cur_block)) {
             CLRBIT(bitmap, cur_block);
             flush_block(&bitmap[cur_block / 32]);
             return cur_block;
         }
+
     return 0;
 }
 
@@ -77,7 +80,7 @@ void
 check_bitmap(void) {
 
     /* Make sure all bitmap blocks are marked in-use */
-    for (uint32_t i = 0; i * BLKBITSIZE < super->s_nblocks; i++)
+    for (blockno_t i = 0; i * BLKBITSIZE < super->s_nblocks; i++)
         assert(!block_is_free(2 + i));
 
     /* Make sure the reserved and root blocks are marked in-use. */
@@ -97,11 +100,6 @@ void
 fs_init(void) {
     static_assert(sizeof(struct File) == 256, "Unsupported file size");
 
-    /* Find a JOS disk.  Use the second IDE disk (number 1) if availabl */
-    if (ide_probe_disk1())
-        ide_set_disk(1);
-    else
-        ide_set_disk(0);
     bc_init();
 
     /* Set "super" to point to the super block. */
@@ -133,6 +131,7 @@ fs_init(void) {
 int
 file_block_walk(struct File *f, blockno_t filebno, blockno_t **ppdiskbno, bool alloc) {
     // LAB 10: Your code here
+
     if (filebno >= NDIRECT + NINDIRECT)
         return -E_INVAL;
 
@@ -146,12 +145,14 @@ file_block_walk(struct File *f, blockno_t filebno, blockno_t **ppdiskbno, bool a
             blockno_t new_block;
             if (!(new_block = alloc_block()))
                 return -E_NO_DISK;
-            
+
             f->f_indirect = new_block;
             memset(diskaddr(f->f_indirect), 0, BLKSIZE);
         }
+        //*ppdiskbno = 0;
         *ppdiskbno = (blockno_t *)diskaddr(f->f_indirect) + filebno - NDIRECT;
     }
+
     return 0;
 }
 
@@ -164,20 +165,23 @@ file_block_walk(struct File *f, blockno_t filebno, blockno_t **ppdiskbno, bool a
  *
  * Hint: Use file_block_walk and alloc_block. */
 int
-file_get_block(struct File *f, uint32_t filebno, char **blk) {
+file_get_block(struct File *f, blockno_t filebno, char **blk) {
     // LAB 10: Your code here
+
     int errno;
     blockno_t *pdiskbno;
+
     if ((errno = file_block_walk(f, filebno, &pdiskbno, 1)))
         return errno;
 
     if (!*pdiskbno) {
         blockno_t new_block;
-            if (!(new_block = alloc_block()))
-                return -E_NO_DISK;
-
+        if (!(new_block = alloc_block()))
+            return -E_NO_DISK;
         *pdiskbno = new_block;
     }
+
+    //*blk = 0;
     *blk = (char *)diskaddr(*pdiskbno);
 
     return 0;
@@ -229,10 +233,10 @@ dir_alloc_file(struct File *dir, struct File **file) {
             }
         }
     }
-    dir->f_size += BLKSIZE;
     int res = file_get_block(dir, nblock, &blk);
     if (res < 0) return res;
-
+    memset(blk, 0, BLKSIZE);
+    dir->f_size += BLKSIZE;
     *file = (struct File *)blk;
     return 0;
 }
@@ -251,52 +255,138 @@ skip_slash(const char *p) {
  * If we cannot find the file but find the directory
  * it should be in, set *pdir and copy the final path
  * element into lastelem. */
+/* Resolve a path and optionally return its canonical form. */
 static int
-walk_path(const char *path, struct File **pdir, struct File **pf, char *lastelem) {
-    const char *p;
+walk_path_internal(const char *path, struct File **pdir,
+                   struct File **pf, char *lastelem,
+                   char *resolved) {
+    static struct File *ancestors[MAXPATHLEN];
+
     char name[MAXNAMELEN];
-    struct File *dir, *f;
+    size_t depth = 0;
     int r;
 
-    //if (*path != '/')
-    //    return -E_BAD_PATH;
-    path = skip_slash(path);
-    f = &super->s_root;
-    dir = 0;
-    name[0] = 0;
-
     if (pdir)
-        *pdir = 0;
-    *pf = 0;
-    while (*path != '\0') {
-        dir = f;
-        p = path;
-        while (*path != '/' && *path != '\0')
-            path++;
-        if (path - p >= MAXNAMELEN)
-            return -E_BAD_PATH;
-        memmove(name, p, path - p);
-        name[path - p] = '\0';
-        path = skip_slash(path);
+        *pdir = NULL;
+
+    *pf = NULL;
+
+    if (!path || !path[0] ||
+        strnlen(path, MAXPATHLEN) >= MAXPATHLEN)
+        return -E_BAD_PATH;
+
+    ancestors[0] = &super->s_root;
+    path = skip_slash(path);
+
+    while (*path) {
+        struct File *dir = ancestors[depth];
 
         if (dir->f_type != FTYPE_DIR)
             return -E_NOT_FOUND;
 
+        if ((r = check_perm(dir, request_uid,
+                            request_gid, PERM_EXEC)) < 0)
+            return r;
+            
+        const char *start = path;
+
+        while (*path && *path != '/')
+            path++;
+
+        size_t len = path - start;
+
+        if (len >= MAXNAMELEN)
+            return -E_BAD_PATH;
+
+        memcpy(name, start, len);
+        name[len] = '\0';
+
+        path = skip_slash(path);
+
+        /* Current directory. */
+        if (!strcmp(name, "."))
+            continue;
+
+        /* Parent directory. */
+        if (!strcmp(name, "..")) {
+            if (depth > 0)
+                depth--;
+
+            continue;
+        }
+
+        struct File *f = NULL;
+
         if ((r = dir_lookup(dir, name, &f)) < 0) {
-            if (r == -E_NOT_FOUND && *path == '\0') {
+            if (r == -E_NOT_FOUND && !*path) {
                 if (pdir)
                     *pdir = dir;
+
                 if (lastelem)
                     strcpy(lastelem, name);
-                *pf = 0;
             }
+
             return r;
+        }
+        if (!f)
+            return -E_INVAL;
+        ancestors[++depth] = f;
+    }
+
+    /* Construct the canonical absolute path. */
+    if (resolved) {
+        size_t len = 1;
+
+        resolved[0] = '/';
+        resolved[1] = '\0';
+
+        for (size_t i = 1; i <= depth; i++) {
+            size_t name_len =
+                strlen(ancestors[i]->f_name);
+
+            size_t sep = i > 1;
+
+            if (len + sep + name_len >= MAXPATHLEN)
+                return -E_BAD_PATH;
+
+            if (sep)
+                resolved[len++] = '/';
+
+            memcpy(resolved + len,
+                   ancestors[i]->f_name, name_len);
+
+            len += name_len;
+            resolved[len] = '\0';
         }
     }
 
-    if (pdir)
-        *pdir = dir;
-    *pf = f;
+    if (pdir && depth > 0)
+        *pdir = ancestors[depth - 1];
+
+    *pf = ancestors[depth];
+
+    return 0;
+}
+
+/* Resolve a path using the existing filesystem interface. */
+static int
+walk_path(const char *path, struct File **pdir,
+          struct File **pf, char *lastelem) {
+    return walk_path_internal(path, pdir, pf, lastelem, NULL);
+}
+
+int
+file_resolve_dir(const char *path, char *resolved) {
+    struct File *f;
+
+    int r = walk_path_internal(path, NULL, &f, NULL, resolved);
+
+    if (r < 0)
+        return r;
+
+    if (f->f_type != FTYPE_DIR)
+        return -E_INVAL;
+
     return 0;
 }
 
@@ -314,14 +404,99 @@ file_create(const char *path, struct File **pf) {
 
     if (!(res = walk_path(path, &dir, &filp, name))) return -E_FILE_EXISTS;
     if (res != -E_NOT_FOUND || dir == 0) return res;
+    if ((res = check_perm(dir, request_uid, request_gid,
+                     PERM_WRITE | PERM_EXEC)) < 0)
+        return res;
     if ((res = dir_alloc_file(dir, &filp)) < 0) return res;
-
+    memset(filp, 0, sizeof(*filp));
     strcpy(filp->f_name, name);
+    filp->f_type = FTYPE_REG;
     *pf = filp;
+
+    filp->f_uid = request_uid;
+    filp->f_gid = request_gid;
+    filp->f_perm = 0644;
+
     file_flush(dir);
     return 0;
 }
 
+/* function that creates a new directory on the specified path and return 0.
+ * On error return < 0. */
+int
+dir_create(const char *path, struct File **pf) {
+    char name[MAXNAMELEN];
+    int res;
+    struct File *dir, *filp;
+
+    if (!(res = walk_path(path, &dir, &filp, name))) return -E_FILE_EXISTS;
+    if (res != -E_NOT_FOUND || dir == 0) return res;
+
+    if ((res = check_perm(dir, request_uid, request_gid,
+                     PERM_WRITE | PERM_EXEC)) < 0)
+        return res;
+    if ((res = dir_alloc_file(dir, &filp)) < 0) return res;
+    memset(filp, 0, sizeof(*filp));
+    strcpy(filp->f_name, name);
+    filp->f_type = FTYPE_DIR;
+    *pf = filp;
+    filp->f_uid = request_uid;
+    filp->f_gid = request_gid;
+    filp->f_perm = 0755;
+
+    file_flush(dir);
+    return 0;
+}
+
+/* Remove an empty directory. */
+int
+dir_remove(const char *path) {
+    struct File *dir = NULL;
+    struct File *parent = NULL;
+
+    int res = walk_path(path, &parent, &dir, NULL);
+    if (res < 0)
+        return res;
+
+    if (!parent || dir == &super->s_root)
+        return -E_INVAL;
+
+    if (dir->f_type != FTYPE_DIR)
+        return -E_INVAL;
+
+    if ((res = check_perm(parent, request_uid, request_gid,
+                          PERM_WRITE | PERM_EXEC)) < 0)
+        return res;
+
+    /* Check every directory entry. */
+    blockno_t nblocks = dir->f_size / BLKSIZE;
+
+    for (blockno_t i = 0; i < nblocks; i++) {
+        char *blk;
+        res = file_get_block(dir, i, &blk);
+
+        if (res < 0)
+            return res;
+
+        struct File *entries = (struct File *)blk;
+
+        for (blockno_t j = 0; j < BLKFILES; j++) {
+            if (entries[j].f_name[0] != '\0')
+                return -E_INVAL;
+        }
+    }
+
+    /* Release the directory's data blocks. */
+    res = file_set_size(dir, 0);
+    if (res < 0)
+        return res;
+
+    /* Mark the directory entry as free. */
+    memset(dir, 0, sizeof(*dir));
+    flush_block(dir);
+
+    return 0;
+}
 /* Open "path".  On success set *pf to point at the file and return 0.
  * On error return < 0. */
 int
@@ -361,6 +536,7 @@ file_read(struct File *f, void *buf, size_t count, off_t offset) {
 ssize_t
 file_write(struct File *f, const void *buf, size_t count, off_t offset) {
     int res;
+    off_t old_size = f->f_size;
 
     /* Extend file if necessary */
     if (offset + count > f->f_size)
@@ -368,9 +544,12 @@ file_write(struct File *f, const void *buf, size_t count, off_t offset) {
 
     for (off_t pos = offset; pos < offset + count;) {
         char *blk;
-        if ((res = file_get_block(f, pos / BLKSIZE, &blk)) < 0) return res;
+        if ((res = file_get_block(f, pos / BLKSIZE, &blk)) < 0) {
+            file_set_size(f, old_size);
+            return res;
+        }
 
-        uint32_t bn = MIN(BLKSIZE - pos % BLKSIZE, offset + count - pos);
+        blockno_t bn = MIN(BLKSIZE - pos % BLKSIZE, offset + count - pos);
         memmove(blk + pos % BLKSIZE, buf, bn);
         pos += bn;
         buf += bn;
@@ -382,7 +561,7 @@ file_write(struct File *f, const void *buf, size_t count, off_t offset) {
 /* Remove a block from file f.  If it's not there, just silently succeed.
  * Returns 0 on success, < 0 on error. */
 static int
-file_free_block(struct File *f, uint32_t filebno) {
+file_free_block(struct File *f, blockno_t filebno) {
     blockno_t *ptr;
     int res = file_block_walk(f, filebno, &ptr, 0);
     if (res < 0) return res;
@@ -428,6 +607,49 @@ file_set_size(struct File *f, off_t newsize) {
     return 0;
 }
 
+int
+file_set_perm(struct File *f, uint16_t perm) {
+    f->f_perm = perm & PERM_ALL;
+    flush_block(f);
+    return 0;
+}
+
+int
+file_set_owner(struct File *f, uint16_t uid, uint16_t gid) {
+    f->f_uid = uid;
+    f->f_gid = gid;
+    flush_block(f);
+    return 0;
+}
+
+int
+check_perm(struct File *f, uint16_t uid,
+           uint16_t gid, int need) {
+    if (uid == 0)
+        return 0;
+
+    uint16_t mask;
+
+    if (uid == f->f_uid) {
+        mask = (f->f_perm >> 6) & 0x7;
+    } else if (gid == f->f_gid) {
+        mask = (f->f_perm >> 3) & 0x7;
+    } else {
+        mask = f->f_perm & 0x7;
+    }
+
+    if ((mask & need) != need)
+        return -E_NO_PERM;
+
+    return 0;
+}
+
+
+void
+fs_set_credentials(uint16_t uid, uint16_t gid) {
+    request_uid = uid;
+    request_gid = gid;
+}
 /* Flush the contents and metadata of file f out to disk.
  * Loop over all the blocks in file.
  * Translate the file block number into a disk block number
@@ -435,6 +657,7 @@ file_set_size(struct File *f, off_t newsize) {
 void
 file_flush(struct File *f) {
     blockno_t *pdiskbno;
+
 
     for (blockno_t i = 0; i < CEILDIV(f->f_size, BLKSIZE); i++) {
         if (file_block_walk(f, i, &pdiskbno, 0) < 0 ||

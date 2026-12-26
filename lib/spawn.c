@@ -81,6 +81,29 @@ spawn(const char *prog, const char **argv) {
     int fd = open(prog, O_RDONLY);
     if (fd < 0) return fd;
 
+
+    struct Stat st;
+    if ((res = fstat(fd, &st)) < 0) {
+        close(fd);
+        return res;
+    }
+
+    if (thisenv->env_uid != 0) {
+        uint16_t mask;
+
+        if (thisenv->env_uid == st.st_uid) {
+            mask = (st.st_perm >> 6) & 0x7;
+        } else if (thisenv->env_gid == st.st_gid) {
+            mask = (st.st_perm >> 3) & 0x7;
+        } else {
+            mask = st.st_perm & 0x7;
+        }
+
+        if (!(mask & PERM_EXEC)) {
+            close(fd);
+            return -E_NO_PERM;
+        }
+    }
     /* Read elf header */
     struct Elf *elf = (struct Elf *)elf_buf;
     res = readn(fd, elf_buf, sizeof(elf_buf));
@@ -121,14 +144,13 @@ spawn(const char *prog, const char **argv) {
         if (ph->p_flags & ELF_PROG_FLAG_EXEC) perm |= PROT_X;
 
         if ((res = map_segment(child, ph->p_va, ph->p_memsz,
-                               fd, ph->p_filesz, ph->p_offset, perm)) < 0)
-            goto error;
+                               fd, ph->p_filesz, ph->p_offset, perm)) < 0) goto error;
     }
 
     close(fd);
 
     /* Copy shared library state. */
-    if ((res = foreach_shared_region(copy_shared_region, &child)) < 0)
+    if ((res = foreach_shared_region(copy_shared_region, &child)) < 0) //в том числе наследование десриптера файлового от процесса к процесу
         panic("copy_shared_region: %i", res);
 
     if ((res = sys_env_set_trapframe(child, &child_tf)) < 0)
@@ -153,9 +175,9 @@ error2:
 int
 spawnl(const char *prog, const char *arg0, ...) {
     /* We calculate argc by advancing the args until we hit NULL.
-    * The contract of the function guarantees that the last
-    * argument will always be NULL, and that none of the other
-    * arguments will be NULL. */
+     * The contract of the function guarantees that the last
+     * argument will always be NULL, and that none of the other
+     * arguments will be NULL. */
     int argc = 0;
     va_list vl;
     va_start(vl, arg0);
@@ -163,7 +185,7 @@ spawnl(const char *prog, const char *arg0, ...) {
     va_end(vl);
 
     /* Now that we have the size of the args, do a second pass
-    * and store the values in a VLA, which has the format of argv */
+     * and store the values in a VLA, which has the format of argv */
     const char *argv[argc + 2];
     argv[0] = arg0;
     argv[argc + 1] = NULL;
@@ -193,7 +215,7 @@ init_stack(envid_t child, const char **argv, struct Trapframe *tf) {
     uintptr_t *argv_store;
 
     /* Count the number of arguments (argc)
-    * and the total amount of space needed for strings (string_size). */
+     * and the total amount of space needed for strings (string_size). */
     string_size = 0;
     for (argc = 0; argv[argc] != 0; argc++)
         string_size += strlen(argv[argc]) + 1;
@@ -265,9 +287,7 @@ static int
 map_segment(envid_t child, uintptr_t va, size_t memsz,
             int fd, size_t filesz, off_t fileoffset, int perm) {
 
-    //cprintf("map_segment %x+%x\n", va, memsz);
-
-    /* Fixup unaligned destination */
+    // Fixup unaligned destination
     int res = PAGE_OFFSET(va);
     if (res) {
         va -= res;
@@ -278,24 +298,47 @@ map_segment(envid_t child, uintptr_t va, size_t memsz,
 
     // LAB 11: Your code here
 
-    /* Allocate filesz - memsz in child */
-    /* Allocate filesz in parent to UTEMP */
-    /* seek() fd to fileoffset  */
-    /* read filesz to UTEMP */
-    /* Map read section conents to child */
-    /* Unmap it from parent */
-    if (memsz > filesz && (res = sys_alloc_region(child, (void *)ROUNDUP(va + filesz, 4096), memsz, perm)))
-        return res;
-    if ((res = sys_alloc_region(0, UTEMP, ROUNDUP(filesz, 4096), PTE_P | PTE_U | PTE_W)))
-        return res;
-    if ((res = seek(fd, fileoffset)))
-        return res;
-    if ((res = readn(fd, UTEMP, filesz)) < 0)
-        return res;
-    if ((res = sys_map_region(0, UTEMP, child, (void *)va, ROUNDUP(filesz, 4096), perm)))
-        return res;
-    if ((res = sys_unmap_region(0, UTEMP, ROUNDUP(filesz, 4096))))
+    size_t fsize = ROUNDUP(filesz, PAGE_SIZE);
+    size_t msize = ROUNDUP(memsz, PAGE_SIZE);
+
+    if (msize > fsize) {
+        res = sys_alloc_region(child,
+                (void *)(va + fsize),
+                msize - fsize, perm);
+
+        if (res < 0)
+            return res;
+    }
+
+    if (fsize == 0)
+        return 0;
+
+    res = sys_alloc_region(0, UTEMP, fsize,
+                       PROT_RW | (perm & PROT_X));
+
+    if (res < 0)
         return res;
 
-    return 0;
+    res = seek(fd, fileoffset);
+
+    if (res < 0)
+        goto cleanup;
+
+    res = readn(fd, UTEMP, filesz);
+
+    if (res < 0)
+        goto cleanup;
+
+    if ((size_t)res != filesz) {
+        res = -E_NOT_EXEC;
+        goto cleanup;
+    }
+
+    res = sys_map_region(0, UTEMP, child,
+                         (void *)va, fsize, perm);
+
+
+cleanup:
+    sys_unmap_region(0, UTEMP, fsize);
+    return res;
 }

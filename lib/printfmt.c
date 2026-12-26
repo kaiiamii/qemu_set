@@ -38,6 +38,7 @@ static const char *const error_string[MAXERROR] = {
         [E_FILE_EXISTS] = "file already exists",
         [E_NOT_EXEC] = "file is not a valid executable",
         [E_NOT_SUPP] = "operation not supported",
+        [E_NO_PERM] = "permission denied",
 };
 
 /*
@@ -220,6 +221,7 @@ vprintfmt(void (*putch)(int, void *), void *put_arg, const char *fmt, va_list ap
             goto number;
 
         case 'o': /* (unsigned) octal */
+            // LAB 1: Your code here:
             num = get_unsigned(&aq, lflag, zflag);
             base = 8;
             goto number;

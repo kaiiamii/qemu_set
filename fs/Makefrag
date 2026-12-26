@@ -33,6 +33,16 @@ USERAPPS :=		$(OBJDIR)/user/init \
 			$(OBJDIR)/user/hello \
 			$(OBJDIR)/user/date \
 			$(OBJDIR)/user/vdate \
+			$(OBJDIR)/user/mkdir \
+            $(OBJDIR)/user/rmdir \
+            $(OBJDIR)/user/testdirs \
+            $(OBJDIR)/user/testdirerrors \
+			$(OBJDIR)/user/pwd \
+			$(OBJDIR)/user/chmod \
+			$(OBJDIR)/user/chown \
+			$(OBJDIR)/user/id \
+			$(OBJDIR)/user/testchmod \
+			$(OBJDIR)/user/testperm
 
 
 FSIMGFILES := $(FSIMGTXTFILES) $(USERAPPS)

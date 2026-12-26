@@ -49,6 +49,7 @@ again:
              * then close the original 'fd'. */
 
             // LAB 11: Your code here
+            //открываем файл на чтение- дексриптер дублируется в стандартный 0-читаем данные не зная откуда
             if ((fd = open(t, O_RDONLY)) < 0) {
                 cprintf("open %s for read: %i", t, fd);
                 exit();
@@ -65,6 +66,7 @@ again:
                 cprintf("syntax error: > not followed by word\n");
                 exit();
             }
+            //перенапряаляение вывода
             if ((fd = open(t, O_WRONLY | O_CREAT | O_TRUNC)) < 0) {
                 cprintf("open %s for write: %i", t, fd);
                 exit();
@@ -75,7 +77,7 @@ again:
             }
             break;
 
-        case '|': /* Pipe */
+        case '|': /* Pipe канал */
             if ((r = pipe(p)) < 0) {
                 cprintf("pipe: %i", r);
                 exit();
@@ -125,7 +127,7 @@ runit:
      * Read all commands from the filesystem: add an initial '/' to
      * the command name.
      * This essentially acts like 'PATH=/'. */
-    if (argv[0][0] != '/') {
+    if (!strchr(argv[0], '/')) {
         argv0buf[0] = '/';
         strcpy(argv0buf + 1, argv[0]);
         argv[0] = argv0buf;
@@ -246,6 +248,42 @@ usage(void) {
     exit();
 }
 
+
+/* Execute cd in the shell process itself. */
+static bool
+try_builtin_cd(const char *line) {
+    char copy[BUFSIZ];
+    char *command = NULL;
+    char *path = NULL;
+    char *extra = NULL;
+
+    size_t len = strnlen(line, sizeof(copy));
+
+    if (len >= sizeof(copy))
+        return false;
+
+    memcpy(copy, line, len + 1);
+
+    gettoken(copy, 0);
+
+    if (gettoken(0, &command) != 'w' ||
+        !command || strcmp(command, "cd"))
+        return false;
+
+    if (gettoken(0, &path) != 'w' ||
+        !path || gettoken(0, &extra) != 0) {
+        printf("Usage: cd <directory>\n");
+        return true;
+    }
+
+    int res = chdir(path);
+
+    if (res < 0)
+        printf("cd %s: %i\n", path, res);
+
+    return true;
+}
+
 void
 umain(int argc, char **argv) {
     int r, interactive, echocmds;
@@ -291,6 +329,9 @@ umain(int argc, char **argv) {
         if (debug) cprintf("LINE: %s\n", buf);
         if (buf[0] == '#') continue;
         if (echocmds) printf("# %s\n", buf);
+
+        if (try_builtin_cd(buf))
+            continue;
         if (debug) cprintf("BEFORE FORK\n");
         if ((r = fork()) < 0) panic("fork: %i", r);
         if (debug) cprintf("FORK: %d\n", r);

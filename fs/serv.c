@@ -6,7 +6,9 @@
 #include <inc/x86.h>
 #include <inc/string.h>
 
+#include "pci.h"
 #include "fs.h"
+#include "nvme.h"
 
 /* The file system server maintains three structures
  * for each open file.
@@ -87,69 +89,160 @@ openfile_lookup(envid_t envid, uint32_t fileid, struct OpenFile **po) {
 /* Open req->req_path in mode req->req_omode, storing the Fd page and
  * permissions to return to the calling environment in *pg_store and
  * *perm_store respectively. */
+
+/* Resolve a client path relative to its working directory. */
+static int
+resolve_client_path(envid_t envid, const char *request,
+                    char *absolute) {
+    char path[MAXPATHLEN];
+
+    static_assert(ENV_WORKPATH_MAX == MAXPATHLEN,
+                  "Incompatible path sizes");
+
+    memcpy(path, request, sizeof(path));
+
+    size_t path_len = strnlen(path, sizeof(path));
+
+    if (path_len == 0 || path_len >= MAXPATHLEN)
+        return -E_BAD_PATH;
+
+    /* Absolute paths do not depend on cwd. */
+    if (path[0] == '/') {
+        memcpy(absolute, path, path_len + 1);
+        return 0;
+    }
+
+    /* Find the requesting environment. */
+    if (envid <= 0)
+        return -E_BAD_ENV;
+
+    const volatile struct Env *client = &envs[ENVX(envid)];
+
+    if (client->env_id != envid ||
+        client->env_status == ENV_FREE ||
+        client->env_status == ENV_DYING)
+        return -E_BAD_ENV;
+
+    const char *cwd = (const char *)client->workpath;
+    size_t len = strnlen(cwd, ENV_WORKPATH_MAX);
+
+    if (len == 0 || len >= ENV_WORKPATH_MAX ||
+        cwd[0] != '/')
+        return -E_BAD_PATH;
+
+    size_t sep = cwd[len - 1] != '/';
+
+    if (len + sep + path_len >= MAXPATHLEN)
+        return -E_BAD_PATH;
+
+    memcpy(absolute, cwd, len);
+
+    if (sep)
+        absolute[len++] = '/';
+
+    memcpy(absolute + len, path, path_len + 1);
+
+    return 0;
+}
+
 int
 serve_open(envid_t envid, struct Fsreq_open *req,
            void **pg_store, int *perm_store) {
+    uint16_t uid = envs[ENVX(envid)].env_uid;
+    uint16_t gid = envs[ENVX(envid)].env_gid;
     char path[MAXPATHLEN];
     struct File *f;
     int res;
     struct OpenFile *o;
+    if ((res = resolve_client_path(envid, req->req_path,
+                                path)) < 0)
+        return res;
 
     if (debug) {
-        cprintf("serve_open %08x %s 0x%x\n", envid, req->req_path, req->req_omode);
+        cprintf("serve_open %08x %s 0x%x\n",
+                envid, path, req->req_omode);
     }
-
-    /* Copy in the path, making sure it's null-terminated */
-    memmove(path, req->req_path, MAXPATHLEN);
+   
     path[MAXPATHLEN - 1] = 0;
 
-    /* Find an open file ID */
+    /* Find an open file ID. */
     if ((res = openfile_alloc(&o)) < 0) {
-        if (debug) cprintf("openfile_alloc failed: %i", res);
+        if (debug)
+            cprintf("openfile_alloc failed: %i", res);
         return res;
     }
 
-    /* Open the file */
-    if (req->req_omode & O_CREAT) {
+    /* Create a directory. */
+    if (req->req_omode & O_MKDIR) {
+        if ((req->req_omode & O_ACCMODE) != O_RDONLY ||
+            (req->req_omode & (O_CREAT | O_TRUNC)))
+            return -E_INVAL;
+
+        if ((res = dir_create(path, &f)) < 0)
+            return res;
+
+    /* Create a regular file. */
+    } else if (req->req_omode & O_CREAT) {
         if ((res = file_create(path, &f)) < 0) {
-            if (!(req->req_omode & O_EXCL) && res == -E_FILE_EXISTS)
+            if (!(req->req_omode & O_EXCL) &&
+                res == -E_FILE_EXISTS)
                 goto try_open;
-            if (debug) cprintf("file_create failed: %i", res);
+
+            if (debug)
+                cprintf("file_create failed: %i", res);
+
             return res;
         }
+
+    /* Open an existing file or directory. */
     } else {
     try_open:
         if ((res = file_open(path, &f)) < 0) {
-            if (debug) cprintf("file_open failed: %i", res);
+            if (debug)
+                cprintf("file_open failed: %i", res);
             return res;
         }
     }
 
-    /* Truncate */
-    if (req->req_omode & O_TRUNC) {
-        if ((res = file_set_size(f, 0)) < 0) {
-            if (debug) cprintf("file_set_size failed: %i", res);
-            return res;
-        }
+    /* Directories can only be opened in read-only mode. */
+    if (f->f_type == FTYPE_DIR) {
+        if ((req->req_omode & O_ACCMODE) != O_RDONLY ||
+            (req->req_omode & O_TRUNC))
+            return -E_INVAL;
     }
-    if ((res = file_open(path, &f)) < 0) {
-        if (debug) cprintf("file_open failed: %i", res);
+
+    int access_mode = req->req_omode & O_ACCMODE;
+    int need = 0;
+
+    if (access_mode == O_RDONLY || access_mode == O_RDWR)
+        need |= PERM_READ;
+
+    if (access_mode == O_WRONLY || access_mode == O_RDWR ||
+        (req->req_omode & O_TRUNC))
+        need |= PERM_WRITE;
+
+    if (need && (res = check_perm(f, uid, gid, need)) < 0)
         return res;
+    /* Truncate a regular file. */
+    if (req->req_omode & O_TRUNC) {
+        if ((res = file_set_size(f, 0)) < 0)
+            return res;
     }
 
-    /* Save the file pointer */
+    /* Save the file pointer. */
     o->o_file = f;
 
-    /* Fill out the Fd structure */
+    /* Fill out the Fd structure. */
     o->o_fd->fd_file.id = o->o_fileid;
     o->o_fd->fd_omode = req->req_omode & O_ACCMODE;
     o->o_fd->fd_dev_id = devfile.dev_id;
     o->o_mode = req->req_omode;
 
-    if (debug) cprintf("sending success, page %08lx\n", (unsigned long)o->o_fd);
+    if (debug)
+        cprintf("sending success, page %08lx\n",
+                (unsigned long)o->o_fd);
 
-    /* Share the FD page with the caller by setting *pg_store,
-     * store its permission in *perm_store */
+    /* Share the FD page with the caller. */
     *pg_store = o->o_fd;
     *perm_store = PROT_RW | PROT_SHARE;
 
@@ -179,6 +272,9 @@ serve_set_size(envid_t envid, union Fsipc *ipc) {
 
     /* Second, call the relevant file system function (from fs/fs.c).
      * On failure, return the error code to the client. */
+    if (o->o_file->f_type == FTYPE_DIR)
+    return -E_INVAL;
+
     return file_set_size(o->o_file, req->req_size);
 }
 
@@ -196,36 +292,22 @@ serve_read(envid_t envid, union Fsipc *ipc) {
     }
 
     // LAB 10: Your code here
-    /*struct Fsret_read *ret = &ipc->readRet;
-    struct OpenFile *o;
-    int errno;
 
-    if ((errno = openfile_lookup(envid, req->req_fileid, &o)))
-        return errno;
-
-    if (req->req_n > PAGE_SIZE)
-        req->req_n = PAGE_SIZE;
-
-    int bytes_cnt = file_read(o->o_file, ret->ret_buf, req->req_n, o->o_fd->fd_offset);
-    if (bytes_cnt > 0)
-        o->o_fd->fd_offset += bytes_cnt;
-    return bytes_cnt;*/
     struct Fsret_read *ret = &ipc->readRet;
-  struct OpenFile *o;
-  int r;
+    struct OpenFile *o;
+    int r = 0;
+    if ((r = openfile_lookup(envid, req->req_fileid, &o)) < 0) {
+        return r;
+    }
+    if (req->req_n > PAGE_SIZE) {
+        req->req_n = PAGE_SIZE;
+    }
 
-  if ((r = openfile_lookup(envid, req->req_fileid, &o)) < 0) {
-    return r;
-  }
-  if (req->req_n > PAGE_SIZE) {
-    req->req_n = PAGE_SIZE;
-  }
-
-  int count = file_read(o->o_file, ret->ret_buf, req->req_n, o->o_fd->fd_offset);
-  if (count > 0) {
-    o->o_fd->fd_offset += count;
-  }
-  return count;
+    int count = file_read(o->o_file, ret->ret_buf, req->req_n, o->o_fd->fd_offset);
+    if (count > 0) {
+        o->o_fd->fd_offset += count;
+    }
+    return count;
 }
 
 /* Write req->req_n bytes from req->req_buf to req_fileid, starting at
@@ -239,28 +321,23 @@ serve_write(envid_t envid, union Fsipc *ipc) {
         cprintf("serve_write %08x %08x %08x\n", envid, req->req_fileid, (uint32_t)req->req_n);
 
     // LAB 10: Your code here
-    /*struct OpenFile *o;
-    int errno;
 
-    if ((errno = openfile_lookup(envid, req->req_fileid, &o)))
-        return errno;
-
-    int bytes_cnt = file_write(o->o_file, req->req_buf, req->req_n, o->o_fd->fd_offset);
-    if (bytes_cnt > 0)
-        o->o_fd->fd_offset += bytes_cnt;
-    return bytes_cnt;*/
     struct OpenFile *o;
-  int r;
+    int r = 0;
+    if ((r = openfile_lookup(envid, req->req_fileid, &o)) < 0) {
+        return r;
+    }
 
-  if ((r = openfile_lookup(envid, req->req_fileid, &o)) < 0) {
-    return r;
-  }
-  int count = file_write(o->o_file, req->req_buf, req->req_n, o->o_fd->fd_offset);
-  if (count > 0) {
-    o->o_fd->fd_offset += count;
-  }
-  return count;
+    if (o->o_file->f_type == FTYPE_DIR)
+    return -E_INVAL;
+
+    int count = file_write(o->o_file, req->req_buf, req->req_n, o->o_fd->fd_offset);
+    if (count > 0) {
+        o->o_fd->fd_offset += count;
+    }
+    return count;
 }
+
 
 /* Stat ipc->stat.req_fileid.  Return the file's struct Stat to the
  * caller in ipc->statRet. */
@@ -278,6 +355,9 @@ serve_stat(envid_t envid, union Fsipc *ipc) {
     strcpy(ret->ret_name, o->o_file->f_name);
     ret->ret_size = o->o_file->f_size;
     ret->ret_isdir = (o->o_file->f_type == FTYPE_DIR);
+    ret->ret_perm = o->o_file->f_perm;
+    ret->ret_uid = o->o_file->f_uid;
+    ret->ret_gid = o->o_file->f_gid;
     return 0;
 }
 
@@ -295,10 +375,146 @@ serve_flush(envid_t envid, union Fsipc *ipc) {
     return 0;
 }
 
+/* Remove an empty directory by its path. */
+int
+serve_rmdir(envid_t envid, union Fsipc *ipc) {
+    char path[MAXPATHLEN];
+    struct File *dir;
+    int res;
+
+    if ((res = resolve_client_path(envid, ipc->rmdir.req_path,
+                               path)) < 0)
+    return res;
+
+    if (!path[0] || strnlen(path, MAXPATHLEN) >= MAXPATHLEN)
+        return -E_BAD_PATH;
+
+    if ((res = file_open(path, &dir)) < 0)
+        return res;
+
+    size_t end = strlen(path);
+
+    while (end > 0 && path[end - 1] == '/')
+        end--;
+
+    size_t start = end;
+
+    while (start > 0 && path[start - 1] != '/')
+        start--;
+
+    if ((end - start == 1 && path[start] == '.') ||
+        (end - start == 2 && path[start] == '.' &&
+                            path[start + 1] == '.'))
+        return -E_INVAL;
+        
+    /* Do not remove a directory with active descriptors. */
+    for (size_t i = 0; i < MAXOPEN; i++) {
+        if (opentab[i].o_file == dir &&
+            sys_region_refs(opentab[i].o_fd, PAGE_SIZE) > 1)
+            return -E_INVAL;
+    }
+
+    /* Do not remove the working directory of a live process. */
+    char resolved[MAXPATHLEN];
+
+    if ((res = file_resolve_dir(path, resolved)) < 0)
+        return res;
+
+    for (size_t i = 0; i < NENV; i++) {
+        if (envs[i].env_status == ENV_FREE ||
+            envs[i].env_status == ENV_DYING)
+            continue;
+
+        if (!strcmp((const char *)envs[i].workpath, resolved))
+            return -E_INVAL;
+    }
+    return dir_remove(path);
+}
+
+
+/* Change the client's current working directory. */
+int
+serve_chdir(envid_t envid, union Fsipc *ipc) {
+    char path[MAXPATHLEN];
+    char resolved[MAXPATHLEN];
+    int res;
+
+    if ((res = resolve_client_path(envid, ipc->chdir.req_path,
+                                   path)) < 0)
+        return res;
+
+    if ((res = file_resolve_dir(path, resolved)) < 0)
+        return res;
+
+    struct File *target = NULL;
+
+    int perm_res = file_open(path, &target);
+    if (perm_res < 0)
+        return perm_res;
+
+    perm_res = check_perm(
+        target,
+        envs[ENVX(envid)].env_uid,
+        envs[ENVX(envid)].env_gid,
+        PERM_EXEC
+    );
+
+    if (perm_res < 0)
+        return perm_res;
+    return sys_env_set_workpath(envid, resolved,
+                                strlen(resolved) + 1);
+}
+
 int
 serve_sync(envid_t envid, union Fsipc *req) {
     fs_sync();
     return 0;
+}
+
+/* Change file permissions (only owner or root). */
+int
+serve_chmod(envid_t envid, union Fsipc *ipc) {
+    struct Fsreq_chmod *req = &ipc->chmod;
+    char path[MAXPATHLEN];
+    struct File *f;
+    int res;
+
+    if ((res = resolve_client_path(envid,
+                                  req->req_path, path)) < 0)
+        return res;
+
+    if ((res = file_open(path, &f)) < 0)
+        return res;
+
+    uint16_t uid = envs[ENVX(envid)].env_uid;
+
+    if (uid != 0 && uid != f->f_uid)
+        return -E_NO_PERM;
+
+    return file_set_perm(f, req->req_perm);
+}
+
+/* Change file owner and group (only root). */
+int
+serve_chown(envid_t envid, union Fsipc *ipc) {
+    struct Fsreq_chown *req = &ipc->chown;
+    char path[MAXPATHLEN];
+    struct File *f;
+    int res;
+
+    uint16_t uid = envs[ENVX(envid)].env_uid;
+
+    if (uid != 0)
+        return -E_NO_PERM;
+
+    if ((res = resolve_client_path(envid,
+                                  req->req_path, path)) < 0)
+        return res;
+
+    if ((res = file_open(path, &f)) < 0)
+        return res;
+
+    return file_set_owner(f, req->req_uid, req->req_gid);
 }
 
 typedef int (*fshandler)(envid_t envid, union Fsipc *req);
@@ -311,7 +527,11 @@ fshandler handlers[] = {
         [FSREQ_FLUSH] = serve_flush,
         [FSREQ_WRITE] = serve_write,
         [FSREQ_SET_SIZE] = serve_set_size,
-        [FSREQ_SYNC] = serve_sync};
+        [FSREQ_SYNC] = serve_sync,
+        [FSREQ_RMDIR] = serve_rmdir,
+        [FSREQ_CHDIR] = serve_chdir,
+        [FSREQ_CHMOD] = serve_chmod,
+        [FSREQ_CHOWN] = serve_chown};
 #define NHANDLERS (sizeof(handlers) / sizeof(handlers[0]))
 
 void
@@ -337,6 +557,17 @@ serve(void) {
         }
 
         pg = NULL;
+
+        const volatile struct Env *client = &envs[ENVX(whom)];
+
+        if (client->env_id != (envid_t)whom ||
+            client->env_status == ENV_FREE ||
+            client->env_status == ENV_DYING) {
+            sys_unmap_region(0, fsreq, PAGE_SIZE);
+            continue;
+        }
+
+        fs_set_credentials(client->env_uid, client->env_gid);
         if (req == FSREQ_OPEN) {
             res = serve_open(whom, (struct Fsreq_open *)fsreq, &pg, &perm);
         } else if (req < NHANDLERS && handlers[req]) {
@@ -345,6 +576,8 @@ serve(void) {
             cprintf("Invalid request code %d from %08x\n", req, whom);
             res = -E_INVAL;
         }
+
+        fs_set_credentials(0, 0);
         ipc_send(whom, res, pg, PAGE_SIZE, perm);
         sys_unmap_region(0, fsreq, PAGE_SIZE);
     }
@@ -355,6 +588,9 @@ umain(int argc, char **argv) {
     static_assert(sizeof(struct File) == 256, "Unsupported file size");
     binaryname = "fs";
     cprintf("FS is running\n");
+
+    pci_init(argv);
+    nvme_init();
 
     /* Check that we are able to do I/O */
     outw(0x8A00, 0x8A00);

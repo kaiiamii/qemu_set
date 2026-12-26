@@ -14,23 +14,18 @@
 extern struct Super *super; /* superblock */
 extern uint32_t *bitmap;    /* bitmap blocks mapped in memory */
 
-/* ide.c */
-bool ide_probe_disk1(void);
-void ide_set_disk(int diskno);
-void ide_set_partition(uint32_t first_sect, uint32_t nsect);
-int ide_read(uint32_t secno, void *dst, size_t nsecs);
-int ide_write(uint32_t secno, const void *src, size_t nsecs);
-
 /* bc.c */
-void *diskaddr(uint32_t blockno);
+void *diskaddr(blockno_t blockno);
 void flush_block(void *addr);
 void bc_init(void);
 
 /* fs.c */
 void fs_init(void);
-int file_get_block(struct File *f, uint32_t file_blockno, char **pblk);
+int file_get_block(struct File *f, blockno_t file_blockno, char **pblk);
 int file_create(const char *path, struct File **f);
-int file_block_walk(struct File *f, uint32_t filebno, uint32_t **ppdiskbno, bool alloc);
+int dir_create(const char *path, struct File **f);
+int dir_remove(const char *path);
+int file_block_walk(struct File *f, blockno_t filebno, blockno_t **ppdiskbno, bool alloc);
 int file_open(const char *path, struct File **f);
 ssize_t file_read(struct File *f, void *buf, size_t count, off_t offset);
 ssize_t file_write(struct File *f, const void *buf, size_t count, off_t offset);
@@ -38,9 +33,15 @@ int file_set_size(struct File *f, off_t newsize);
 void file_flush(struct File *f);
 int file_remove(const char *path);
 void fs_sync(void);
+int file_resolve_dir(const char *path, char *resolved);
+int file_set_perm(struct File *f, uint16_t perm);
+int file_set_owner(struct File *f, uint16_t uid, uint16_t gid);
+int check_perm(struct File *f, uint16_t uid,
+               uint16_t gid, int need);
 
-/* int  map_block(uint32_t); */
-bool block_is_free(uint32_t blockno);
+void fs_set_credentials(uint16_t uid, uint16_t gid);
+
+bool block_is_free(blockno_t blockno);
 blockno_t alloc_block(void);
 
 /* test.c */

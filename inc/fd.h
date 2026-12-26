@@ -42,6 +42,9 @@ struct Stat {
     off_t st_size;
     int st_isdir;
     struct Dev *st_dev;
+    uint16_t st_perm;
+    uint16_t st_uid;
+    uint16_t st_gid;
 };
 
 char *fd2data(struct Fd *fd);

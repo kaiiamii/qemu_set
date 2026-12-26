@@ -105,6 +105,10 @@ opendisk(const char *name) {
     super->s_magic = FS_MAGIC;
     super->s_nblocks = nblocks;
     super->s_root.f_type = FTYPE_DIR;
+
+    super->s_root.f_perm = 0755;
+    super->s_root.f_uid = 0;
+    super->s_root.f_gid = 0;
     strcpy(super->s_root.f_name, "/");
 
     nbitblocks = (nblocks + BLKBITSIZE - 1) / BLKBITSIZE;
@@ -147,11 +151,15 @@ startdir(struct File *f, struct Dir *dout) {
 
 struct File *
 diradd(struct Dir *d, uint32_t type, const char *name) {
-    struct File *out = &d->ents[d->n++];
-    if (d->n > MAX_DIR_ENTS)
+    if (d->n >= MAX_DIR_ENTS)
         panic("too many directory entries");
+
+    struct File *out = &d->ents[d->n++];
+
+    memset(out, 0, sizeof(*out));
     strcpy(out->f_name, name);
     out->f_type = type;
+
     return out;
 }
 
@@ -191,6 +199,19 @@ writefile(struct Dir *dir, const char *name) {
     f = diradd(dir, FTYPE_REG, last);
     start = alloc(st.st_size);
     readn(fd, start, st.st_size);
+
+    f->f_uid = 0;
+    f->f_gid = 0;
+
+    if (st.st_size >= 4 &&
+        start[0] == 0x7f &&
+        start[1] == 'E' &&
+        start[2] == 'L' &&
+        start[3] == 'F') {
+        f->f_perm = 0755;
+    } else {
+        f->f_perm = 0644;
+    }
     finishfile(f, blockof(start), st.st_size);
     close(fd);
 }

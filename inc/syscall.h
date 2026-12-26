@@ -9,6 +9,7 @@ enum {
     SYS_env_destroy,
     SYS_alloc_region,
     SYS_map_region,
+    SYS_map_physical_region,
     SYS_unmap_region,
     SYS_region_refs,
     SYS_exofork,
@@ -19,6 +20,9 @@ enum {
     SYS_ipc_try_send,
     SYS_ipc_recv,
     SYS_gettime,
+    SYS_env_set_workpath,
+    SYS_setuid,
+    SYS_setgid,
     NSYSCALLS
 };
 

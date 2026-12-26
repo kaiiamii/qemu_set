@@ -67,10 +67,10 @@ char *readline(const char *buf);
 #define PROT_W       0x2 /* Writable */
 #define PROT_R       0x4 /* Readable (mostly ignored) */
 #define PROT_RW      (PROT_R | PROT_W)
-#define PROT_WC      0x8 /* Write-combining */
-#define PROT_CD      0x18 /* Cache disable */
-#define PROT_SHARE   0x40 /* Shared copy flag */
-#define PROT_LAZY    0x80 /* Copy-on-Write flag */
+#define PROT_WC      0x8   /* Write-combining */
+#define PROT_CD      0x18  /* Cache disable */
+#define PROT_SHARE   0x40  /* Shared copy flag */
+#define PROT_LAZY    0x80  /* Copy-on-Write flag */
 #define PROT_COMBINE 0x100 /* Combine old and new priviliges */
 #define PROT_AVAIL   0xA00 /* Free-to-use flags, available for applications */
 /* (mapped directly to page table unused flags) */
@@ -90,6 +90,8 @@ int sys_env_set_pgfault_upcall(envid_t env, void *upcall);
 int sys_alloc_region(envid_t env, void *pg, size_t size, int perm);
 int sys_map_region(envid_t src_env, void *src_pg,
                    envid_t dst_env, void *dst_pg, size_t size, int perm);
+int sys_map_physical_region(uintptr_t pa, envid_t dst_env,
+                            void *dst_pg, size_t size, int perm);
 int sys_unmap_region(envid_t env, void *pg, size_t size);
 int sys_ipc_try_send(envid_t to_env, uint64_t value, void *pg, size_t size, int perm);
 int sys_ipc_recv(void *rcv_pg, size_t size);
@@ -119,6 +121,7 @@ envid_t sfork(void);
 /* uvpt.c */
 int foreach_shared_region(int (*fun)(void *start, void *end, void *arg), void *arg);
 pte_t get_uvpt_entry(void *addr);
+uintptr_t get_phys_addr(void *va);
 int get_prot(void *va);
 bool is_page_dirty(void *va);
 bool is_page_present(void *va);
@@ -157,7 +160,21 @@ int pipeisclosed(int pipefd);
 /* wait.c */
 void wait(envid_t env);
 
+/* dir.c */
+int mkdir(const char *dirname);
+int rmdir(const char *dirname);
+
+int sys_env_set_workpath(envid_t envid, const char *path,
+                        size_t len);
+int chdir(const char *path);
+char *getcwd(char *buf, int maxlen);
+int sys_setuid(uint16_t uid);
+int sys_setgid(uint16_t gid);
+int chmod(const char *path, uint16_t perm);
+int chown(const char *path, uint16_t uid, uint16_t gid);
+
 /* File open modes */
+#define O_MKDIR 0x0800 /* create directory */
 #define O_RDONLY  0x0000 /* open for reading only */
 #define O_WRONLY  0x0001 /* open for writing only */
 #define O_RDWR    0x0002 /* open for reading and writing */
